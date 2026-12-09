@@ -51,6 +51,15 @@ export default {
       for (const [key, value] of Object.entries(cors)) result.headers.set(key, value);
       return result;
     }
+    if (url.pathname === '/discovery') {
+      if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket')
+        return new Response(null, { status: 426 });
+      // Only trust Cloudflare's connecting address, never a client-supplied network key.
+      const ip = request.headers.get('CF-Connecting-IP') ||
+        (['localhost', '127.0.0.1'].includes(url.hostname) ? 'local-development' : null);
+      if (!ip) return new Response(null, { status: 503 });
+      return env.DISCOVERY.get(env.DISCOVERY.idFromName(ip)).fetch(request);
+    }
     const match = /^\/room\/([0-9A-HJKMNP-TV-Z]{20})$/.exec(url.pathname);
     if (!match) return new Response(null, { status: 404 });
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket')
@@ -58,6 +67,116 @@ export default {
     return env.ROOM.get(env.ROOM.idFromName(match[1])).fetch(request);
   }
 };
+
+const uuid = value => typeof value === 'string' && /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/.test(value);
+
+export class Discovery {
+  constructor(ctx) { this.ctx = ctx; }
+  peers() { return this.ctx.getWebSockets(); }
+  send(ws, message) { try { ws.send(JSON.stringify(message)); } catch { /* Closing peer. */ } }
+  fetch() {
+    if (this.peers().length >= 64) return new Response(null, { status: 429 });
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({});
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  broadcast() {
+    const peers = this.peers().map(ws => ({ ws, state: ws.deserializeAttachment() }));
+    for (const { ws, state } of peers) {
+      if (!state.id) continue;
+      this.send(ws, { type: 'devices', devices: peers.filter(p => p.ws !== ws && p.state.id &&
+        p.state.id !== state.id && !p.state.busy && !p.state.pending &&
+        !state.blocked.includes(p.state.id) && !p.state.blocked.includes(state.id))
+        .map(p => ({ id: p.state.id, name: p.state.name })) });
+    }
+  }
+  clear(ws, reason) {
+    const state = ws.deserializeAttachment();
+    if (!state.pending) return;
+    const pending = state.pending;
+    delete state.pending;
+    ws.serializeAttachment(state);
+    this.send(ws, { type: 'result', reason });
+    for (const peer of this.peers()) {
+      if (peer === ws) continue;
+      const other = peer.deserializeAttachment();
+      if (other.pending?.id !== pending.id) continue;
+      delete other.pending;
+      peer.serializeAttachment(other);
+      this.send(peer, { type: 'result', reason });
+    }
+  }
+  webSocketMessage(ws, raw) {
+    if (typeof raw !== 'string' || raw.length > 8192) return;
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+    let state = ws.deserializeAttachment();
+    if (msg.type === 'announce') {
+      if (!uuid(msg.id) || typeof msg.name !== 'string' || !msg.name.trim() || msg.name.length > 32 ||
+          !Array.isArray(msg.blocked) || msg.blocked.length > 100 || !msg.blocked.every(uuid)) return;
+      if (state.id && state.id !== msg.id) return;
+      if (msg.busy) this.clear(ws, 'cancelled');
+      state = ws.deserializeAttachment();
+      ws.serializeAttachment({ ...state, id: msg.id, name: msg.name.trim(), blocked: msg.blocked, busy: !!msg.busy });
+      this.broadcast();
+      return;
+    }
+    if (!state.id) return;
+    if (msg.type === 'cancel') { this.clear(ws, 'cancelled'); this.broadcast(); return; }
+    if (msg.type === 'request') {
+      if (state.busy || state.pending) return;
+      if (Date.now() - (state.lastRequest || 0) < 5000) {
+        this.send(ws, { type: 'result', reason: 'unavailable' }); return;
+      }
+      const peer = this.peers().find(p => p !== ws && p.deserializeAttachment().id === msg.target);
+      const other = peer?.deserializeAttachment();
+      if (!other || other.id === state.id || other.busy || other.pending ||
+          other.blocked.includes(state.id) || state.blocked.includes(other.id)) {
+        this.send(ws, { type: 'result', reason: 'unavailable' }); return;
+      }
+      const pending = { id: crypto.randomUUID(), from: state.id, to: other.id, expires: Date.now() + 30000 };
+      ws.serializeAttachment({ ...state, pending, lastRequest: Date.now() });
+      peer.serializeAttachment({ ...other, pending });
+      this.send(ws, { type: 'waiting', id: pending.id });
+      this.send(peer, { type: 'invitation', id: pending.id, from: state.id, name: state.name });
+      this.ctx.storage.setAlarm(Math.min(...this.peers().map(p =>
+        p.deserializeAttachment().pending?.expires || Infinity)));
+      this.broadcast();
+      return;
+    }
+    if (msg.type !== 'respond' || !state.pending || msg.id !== state.pending.id || state.pending.to !== state.id) return;
+    const peer = this.peers().find(p => p !== ws && p.deserializeAttachment().pending?.id === msg.id);
+    if (!peer || state.pending.expires <= Date.now()) { this.clear(ws, 'expired'); this.broadcast(); return; }
+    if (msg.accept !== true) { this.clear(ws, 'rejected'); this.broadcast(); return; }
+    const code = Array.from(crypto.getRandomValues(new Uint8Array(20)), n => '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[n & 31]).join('');
+    for (const p of [ws, peer]) {
+      const s = p.deserializeAttachment();
+      delete s.pending;
+      p.serializeAttachment({ ...s, busy: true });
+      this.send(p, { type: 'accepted', code });
+    }
+    this.broadcast();
+  }
+  async alarm() {
+    let next = Infinity;
+    for (const ws of this.peers()) {
+      const pending = ws.deserializeAttachment().pending;
+      if (pending?.expires <= Date.now()) this.clear(ws, 'expired');
+      else if (pending) next = Math.min(next, pending.expires);
+    }
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
+    this.broadcast();
+  }
+  webSocketClose(ws) {
+    this.clear(ws, 'unavailable');
+    ws.serializeAttachment({});
+    try { ws.close(); } catch { /* Already closed. */ }
+    this.broadcast();
+  }
+  webSocketError(ws) { this.webSocketClose(ws); }
+}
 
 export class Room {
   constructor(ctx) { this.ctx = ctx; }

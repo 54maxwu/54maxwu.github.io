@@ -28,18 +28,27 @@
   <button id="theme" title="切換色彩主題" aria-label="切換色彩主題"><svg><use href="#i-theme"/></svg></button>
 </header>
 <main>
-  <div id="empty"><h1>在另一台裝置上開啟裝置快傳</h1><p>建立邀請或加入私人房間，即可互傳檔案和文字</p></div>
+  <div id="empty"><h1>在另一台裝置上開啟裝置快傳</h1><p>點選附近裝置送出連線邀請，或使用私人房間配對</p>
+    <section id="nearby" aria-label="附近裝置">
+      <div id="nearby-devices"></div>
+      <p id="discovery-status" role="status">正在尋找附近裝置…</p>
+      <small>只顯示同一對外 IP 且開著快傳的裝置，不代表完整區網清單。</small>
+      <button id="cancel-invitation" hidden>取消連線邀請</button>
+    </section>
+  </div>
   <button id="device" hidden><span><svg><use href="#i-device"/></svg></span>已配對的裝置<small>點擊傳送檔案或文字</small></button>
 </main>
 <footer>
   <button id="radar" aria-label="配對裝置"><svg><use href="#i-radar"/></svg></button>
   <div>此裝置名稱為： <strong id="device-name">我的裝置</strong> <button id="rename" aria-label="更改裝置名稱" title="更改裝置名稱">✎</button></div>
-  <button id="visibility" class="visibility">可見於： <strong>私人房間</strong></button>
+  <button id="visibility" class="visibility">可見於： <strong id="visibility-text">附近裝置</strong></button>
   <p id="status" role="status" aria-live="polite">尚未配對</p>
 </footer>
 <dialog id="pair-dialog">
   <button class="close" type="button" aria-label="關閉">×</button>
   <h2>配對裝置</h2>
+  <label class="check"><input id="discoverable" type="checkbox" checked>讓附近裝置看見我並詢問連線</label>
+  <button id="clear-blocked" type="button">解除所有「不要再詢問」</button>
   <div id="setup">
     <button id="create" class="primary">建立邀請</button>
     <form id="join">
@@ -59,6 +68,13 @@
     <button id="leave" type="button">離開房間</button>
   </div>
   <p id="pair-status" role="status"></p>
+</dialog>
+<dialog id="connection-dialog" aria-labelledby="connection-title">
+  <h2 id="connection-title">連線邀請</h2>
+  <p id="connection-offer"></p>
+  <label class="check"><input id="block-device" type="checkbox">不要再詢問此裝置</label>
+  <button id="accept-connection" class="primary">接受連線</button>
+  <button id="reject-connection">拒絕</button>
 </dialog>
 <dialog id="send-dialog">
   <button class="close" type="button" aria-label="關閉">×</button>

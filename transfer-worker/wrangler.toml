@@ -9,3 +9,11 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+[[durable_objects.bindings]]
+name = "DISCOVERY"
+class_name = "Discovery"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Discovery"]

@@ -65,4 +65,11 @@ progress{width:100%;accent-color:var(--blue)}
 #received pre{white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;font:inherit}
 a{color:var(--blue)}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#empty{max-height:100%;overflow:auto;width:100%}
+#nearby{margin:24px auto 0;max-width:520px}
+#nearby-devices{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-bottom:16px}
+#nearby-devices button{border:1px solid var(--line);border-radius:12px;padding:16px;background:var(--bg);color:var(--blue);max-width:200px;overflow-wrap:anywhere}
+#nearby small{display:block;margin:10px 0;opacity:.75}
+.check{display:flex;align-items:center;justify-content:center;gap:8px}
+dialog .check input{width:auto;margin:0;flex-shrink:0}
 @media(max-width:340px){.toolbar{right:4px}.toolbar button{width:42px}}

@@ -18,6 +18,7 @@ const status = value => {
 let session, connection, files = [], transfer, timer, downloads = [];
 
 function showDialog(id) {
+  if (id !== 'connection-dialog' && $('connection-dialog').open) return;
   const dialog = $(id);
   for (const open of document.querySelectorAll('dialog[open]')) {
     if (open !== dialog) open.close();
@@ -84,6 +85,7 @@ function leave(message = '尚未配對') {
   $('relay').value = '';
   $('code').value = '';
   history.replaceState(null, '', location.pathname + location.search);
+  announceDiscovery();
 }
 
 function openRoom(code) {
@@ -96,6 +98,8 @@ function openRoom(code) {
   $('relay').value = '';
   const ws = new WebSocket(API.replace(/^http/, 'ws') + '/room/' + code);
   const current = session = { ws, relay, epoch: 0 };
+  cancelInvitation();
+  announceDiscovery();
   current.deadline = setTimeout(() => {
     if (current === session) leave('配對服務連線逾時，請稍後再試。');
   }, 12000);
@@ -625,6 +629,7 @@ $('rename').onclick = () => {
   if (!name) return;
   $('device-name').textContent = name;
   localStorage.setItem('transfer-device-name', name);
+  announceDiscovery();
 };
 $('notify').onclick = async () => {
   const permission = await window.Notification?.requestPermission();
@@ -638,4 +643,147 @@ if (valid(initial)) {
 } else {
   status('尚未配對');
 }
-window.addEventListener('pagehide', () => { session?.ws.close(); });
+let discovery, discoveryRetry, invitation, invitationTimer, discoveryNotice;
+const validDeviceID = id => typeof id === 'string' && /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/.test(id);
+let deviceID = localStorage.getItem('transfer-device-id');
+if (!validDeviceID(deviceID)) {
+  deviceID = crypto.randomUUID();
+  localStorage.setItem('transfer-device-id', deviceID);
+}
+let blocked;
+try { blocked = JSON.parse(localStorage.getItem('transfer-blocked') || '[]'); } catch { blocked = []; }
+if (!Array.isArray(blocked)) blocked = [];
+blocked = blocked.filter(validDeviceID).slice(-100);
+$('discoverable').checked = localStorage.getItem('transfer-discoverable') !== 'false';
+function discoverySend(message) {
+  if (discovery?.readyState === WebSocket.OPEN) discovery.send(JSON.stringify(message));
+}
+function announceDiscovery() {
+  discoverySend({ type: 'announce', id: deviceID, name: $('device-name').textContent,
+    blocked, busy: !!session });
+}
+function endInvitation(message) {
+  invitation = undefined;
+  clearTimeout(invitationTimer);
+  $('connection-dialog').close();
+  $('cancel-invitation').hidden = true;
+  if (message) $('discovery-status').textContent = discoveryNotice = message;
+}
+function cancelInvitation() {
+  if (invitation) discoverySend({ type: 'cancel' });
+  endInvitation();
+}
+function connectDiscovery() {
+  clearTimeout(discoveryRetry);
+  $('visibility-text').textContent = $('discoverable').checked ? '附近裝置' : '私人房間';
+  if (!$('discoverable').checked || !window.isSecureContext || !window.RTCPeerConnection) {
+    $('discovery-status').textContent = '附近裝置探索已關閉，可使用私人房間配對。';
+    return;
+  }
+  const ws = discovery = new WebSocket(API.replace(/^http/, 'ws') + '/discovery');
+  ws.onopen = announceDiscovery;
+  ws.onmessage = event => {
+    if (ws !== discovery) return;
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    if (msg.type === 'devices') {
+      $('nearby-devices').replaceChildren();
+      for (const peer of msg.devices) {
+        if (blocked.includes(peer.id)) continue;
+        const button = document.createElement('button');
+        button.textContent = peer.name;
+        button.disabled = !!session || !!invitation;
+        button.onclick = () => {
+          if (session || invitation) return;
+          discoveryNotice = undefined;
+          invitation = { target: peer.id };
+          discoverySend({ type: 'request', target: peer.id });
+          $('discovery-status').textContent = '等待「' + peer.name + '」接受連線…';
+          $('cancel-invitation').hidden = false;
+          for (const b of $('nearby-devices').children) b.disabled = true;
+          invitationTimer = setTimeout(() => { cancelInvitation(); $('discovery-status').textContent = '邀請已逾時。'; }, 35000);
+        };
+        $('nearby-devices').append(button);
+      }
+      if (!invitation) $('discovery-status').textContent = discoveryNotice || ($('nearby-devices').childElementCount
+        ? '點選裝置，詢問對方是否連線。' : '尚未找到可連線的裝置，請在另一台裝置開啟快傳。');
+    }
+    if (msg.type === 'invitation') {
+      if (session || invitation || blocked.includes(msg.from)) {
+        discoverySend({ type: 'respond', id: msg.id, accept: false }); return;
+      }
+      invitation = msg;
+      discoveryNotice = undefined;
+      $('block-device').checked = false;
+      $('connection-offer').textContent = '「' + msg.name + '」想與你連線，要接受嗎？';
+      showDialog('connection-dialog');
+      invitationTimer = setTimeout(() => { cancelInvitation(); $('discovery-status').textContent = '邀請已逾時。'; }, 30000);
+    }
+    if (msg.type === 'result') {
+      endInvitation(({ rejected: '對方已拒絕連線。', expired: '連線邀請已逾時。',
+        cancelled: '連線邀請已取消。', unavailable: '裝置目前無法接受連線。' })[msg.reason]);
+    }
+    if (msg.type === 'accepted') {
+      const expected = !!invitation;
+      endInvitation();
+      if (expected && !session && valid(msg.code)) openRoom(msg.code);
+      else announceDiscovery();
+    }
+  };
+  ws.onclose = () => {
+    if (ws !== discovery) return;
+    discovery = undefined;
+    endInvitation('設備探索暫時無法使用，仍可使用私人房間配對。');
+    $('nearby-devices').replaceChildren();
+    discoveryRetry = setTimeout(connectDiscovery, 10000);
+  };
+}
+function respondToConnection(accept) {
+  if (!invitation?.from) return;
+  discoverySend({ type: 'respond', id: invitation.id, accept });
+  if (!accept && $('block-device').checked) {
+    blocked = [...new Set([...blocked, invitation.from])].slice(-100);
+    localStorage.setItem('transfer-blocked', JSON.stringify(blocked));
+    announceDiscovery();
+  }
+  // Keep the pending invitation until the server acknowledges acceptance.
+  $('connection-dialog').close();
+}
+$('accept-connection').onclick = () => respondToConnection(true);
+$('reject-connection').onclick = () => respondToConnection(false);
+$('connection-dialog').addEventListener('cancel', event => { event.preventDefault(); respondToConnection(false); });
+$('cancel-invitation').onclick = cancelInvitation;
+$('discoverable').onchange = () => {
+  localStorage.setItem('transfer-discoverable', $('discoverable').checked);
+  cancelInvitation();
+  const old = discovery;
+  discovery = undefined;
+  old?.close();
+  $('nearby-devices').replaceChildren();
+  connectDiscovery();
+};
+$('clear-blocked').onclick = () => {
+  blocked = [];
+  localStorage.setItem('transfer-blocked', '[]');
+  announceDiscovery();
+  $('clear-blocked').textContent = '已解除所有「不要再詢問」';
+};
+window.addEventListener('storage', event => {
+  if (event.key === 'transfer-blocked') {
+    try {
+      const value = JSON.parse(event.newValue || '[]');
+      if (Array.isArray(value)) blocked = value.filter(validDeviceID).slice(-100);
+    } catch { return; }
+    if (invitation?.from && blocked.includes(invitation.from)) respondToConnection(false);
+    announceDiscovery();
+  }
+});
+connectDiscovery();
+window.addEventListener('pagehide', () => {
+  clearTimeout(discoveryRetry);
+  const old = discovery;
+  discovery = undefined;
+  old?.close();
+  session?.ws.close();
+});
+window.addEventListener('pageshow', event => { if (event.persisted) connectDiscovery(); });
