@@ -77,6 +77,7 @@ export class Actor {
   }
 
   spawn(sp) {
+    this.coyote = this.jumpBuffer = 0; this.jumpHeld = false;
     this.weaponAction = (this.weaponAction || 0) + 1;
     this.speed = 0; this.walk = false; this.aimPunch = 0;
     this.jumpCD = this.slideCD = this.mantleCD = this.stepDist = 0;
@@ -126,6 +127,13 @@ export class Actor {
       if (!this.crouch || !this.onGround || Math.hypot(this.vel.x, this.vel.z) < SLIDE_MIN) this.slideT = 0;
     }
 
+    if (this.isPlayer) {
+      this.coyote = this.onGround ? .08 : Math.max(0, (this.coyote || 0) - dt);
+      if (!this.onGround && jump && this.coyote > 0 && this.jumpCD <= 0) {
+        this.vel.y = JUMP_SPEED; this.jumpCD = .35; this.coyote = this.jumpBuffer = 0;
+        this.game.onJump(this);
+      }
+    }
     if (this.onGround) this.groundMove(dt, dirX, dirZ, wishSpeed, jump);
     else this.accelerate(dt, dirX, dirZ, Math.min(wishSpeed, AIR_MAX), AIR_ACCEL);
     this.vel.y -= GRAVITY * dt;
@@ -173,6 +181,7 @@ export class Actor {
     if (!(this.slideT > 0)) this.accelerate(dt, dx, dz, wishSpeed, GROUND_ACCEL);
     if (jump && this.jumpCD <= 0) {
       v.y = JUMP_SPEED; this.onGround = false; this.jumpCD = 0.35; this.slideT = 0;
+      this.coyote = this.jumpBuffer = 0;
       this.game.onJump(this);
     }
   }

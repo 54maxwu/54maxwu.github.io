@@ -212,9 +212,11 @@ const RC = new Set(['concrete', 'granite', 'stone', 'white', 'beige']);
 
 // 靜態實例集合：只在內容變動時重建矩陣（地上殘骸、斷面殘塊、鋼筋）
 export class StaticSet {
+  static phase = 0;
   constructor(scene, geo, mat, max, shadow, lifetime = Infinity) {
     this.max = max; this.items = []; this.dirty = false;
-    this.lifetime = lifetime; this.time = 0; this.nextRefresh = 0;
+    this.lifetime = lifetime; this.time = 0; this.nextRefresh = (StaticSet.phase++ % 3) / 12;
+    this.lastCamera = new THREE.Vector3(Infinity, Infinity, Infinity);
     this.mesh = new THREE.InstancedMesh(geo, mat, max);
     this.mesh.count = 0; this.mesh.frustumCulled = false; this.mesh.castShadow = !!shadow; this.mesh.receiveShadow = true;
     scene.add(this.mesh); this._d = new THREE.Object3D(); this._c = new THREE.Color();
@@ -227,10 +229,14 @@ export class StaticSet {
     // Refresh at 4 Hz even without new damage: distant detail returns when approached.
     if (this.time >= this.nextRefresh) {
       this.nextRefresh = this.time + 0.25;
-      this.items = this.items.filter(it => this.time - it.born < this.lifetime);
-      this.dirty = true;
+      if (Number.isFinite(this.lifetime) && this.items.some(it => this.time - it.born >= this.lifetime - 5)) {
+        this.items = this.items.filter(it => this.time - it.born < this.lifetime);
+        this.dirty = true;
+      }
+      if (camera && this.lastCamera.distanceToSquared(camera.position) >= 1) this.dirty = true;
     }
     if (!this.dirty) return; this.dirty = false;
+    if (camera) this.lastCamera.copy(camera.position);
     const D = this._d, M = this.mesh;
     let count = 0;
     for (let i = 0; i < this.items.length; i++) {
@@ -241,7 +247,10 @@ export class StaticSet {
       if (it.col) M.setColorAt(count, this._c.setRGB(it.col[0], it.col[1], it.col[2]));
       count++;
     }
-    M.count = count; M.instanceMatrix.needsUpdate = true; if (M.instanceColor) M.instanceColor.needsUpdate = true;
+    M.count = count;
+    M.instanceMatrix.clearUpdateRanges(); M.instanceMatrix.addUpdateRange(0, count * 16);
+    M.instanceMatrix.needsUpdate = true;
+    if (M.instanceColor) { M.instanceColor.clearUpdateRanges(); M.instanceColor.addUpdateRange(0, count * 3); M.instanceColor.needsUpdate = true; }
   }
 }
 

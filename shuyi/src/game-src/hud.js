@@ -19,6 +19,7 @@ import { WEAPONS, PRIMARIES, CAUSES } from './weapons.js';
 const TEAM_NAME = { BL: '女生隊', GR: '男生隊' };
 const OPTS_KEY = 'sy_campus_opts';
 const $ = (sel, root = document) => root.querySelector(sel);
+export function setText(el, value) { const text = String(value); if (el.textContent !== text) el.textContent = text; }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const svgURL = (svg) => 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
 
@@ -56,6 +57,7 @@ const field = (label, body) => `<div class="opt"><div class="lab">${label}</div>
 const SENS = field('滑鼠靈敏度', slider('sens', 0.2, 3, 0.05));
 const FOV = field('視野 FOV', slider('fov', 65, 100, 1));
 const VOL = field('音量', slider('vol', 0, 1, 0.05));
+const MOTION = field('鏡頭晃動／震動', slider('motion', 0, 1, 0.05));
 const TOD = field('時間', seg('tod', [['day', '白天'], ['dusk', '黃昏']]));
 
 const TEMPLATE = `
@@ -120,7 +122,7 @@ const TEMPLATE = `
         ${TOD}
         ${field('畫質', seg('quality', [['low', '流暢'], ['medium', '均衡'], ['high', '極致']]))}
       </div>
-      <div class="row3">${field('靈敏度', slider('sens', 0.2, 3, 0.05))}${FOV}${VOL}</div>
+      <div class="row3">${field('靈敏度', slider('sens', 0.2, 3, 0.05))}${FOV}${VOL}</div>${MOTION}
       <button class="go" id="btnStart">開始上課</button>
       <div class="note">按下開始後滑鼠會被鎖定，按 Esc 暫停。切換畫質會重新載入頁面。</div>
     </section>
@@ -128,7 +130,7 @@ const TEMPLATE = `
 </div>
 
 <div id="pause" class="screen hidden"><div class="panel"><h2>下課時間</h2>
-  ${SENS}${FOV}${VOL}${TOD}
+  ${SENS}${FOV}${VOL}${MOTION}${TOD}
   <button class="go" id="btnResume">繼續</button>
   <button class="go sec" id="btnQuit">回主選單</button>
 </div></div>
@@ -159,6 +161,14 @@ export class HUD {
     this.dmgDirs = [];
     this.hitT = 0; this.toastT = 0; this.slotsT = 0;
     this.radarCtx = this.el.radar.getContext('2d');
+    this.resizeRadar = () => {
+      const cv = this.el.radar;
+      // Called outside the per-frame HUD path; hidden menu canvases are measured on show.
+      this.radarWidth = Math.max(1, Math.round(cv.clientWidth * 1.5));
+      this.radarHeight = Math.max(1, Math.round(cv.clientHeight * 1.5));
+      this.radarGradient = null;
+    };
+    addEventListener('resize', this.resizeRadar);
     const touch = matchMedia('(pointer:coarse)').matches;
     this.opts = normalizeOptions(null, touch);
     try { this.opts = normalizeOptions(JSON.parse(localStorage.getItem(OPTS_KEY) || '{}'), touch); } catch { /* 無痕模式等情況讀不到就用預設 */ }
@@ -240,6 +250,7 @@ export class HUD {
     if (name === 'menu' || name === 'pause') this.syncControls();
     for (const n of ['menu', 'pause', 'end', 'loadout', 'loading']) this.el[n].classList.toggle('hidden', n !== name);
     this.el.hud.classList.toggle('hidden', name === 'menu' || name === 'loading' || name === 'end');
+    if (!this.el.hud.classList.contains('hidden')) this.resizeRadar();
   }
 
   loading(p, text) {
@@ -252,16 +263,16 @@ export class HUD {
 
   update(dt, s) {
     const e = this.el;
-    e.sBL.textContent = s.score.BL;
-    e.sGR.textContent = s.score.GR;
+    setText(e.sBL, s.score.BL);
+    setText(e.sGR, s.score.GR);
     const left = Math.max(0, s.timeLeft), m = Math.floor(left / 60), sec = Math.floor(left % 60);
-    e.sTime.textContent = `${m}:${String(sec).padStart(2, '0')}`;
-    e.sGoal.textContent = `先到 ${s.goal} 殺獲勝`;
+    setText(e.sTime, `${m}:${String(sec).padStart(2, '0')}`);
+    setText(e.sGoal, `先到 ${s.goal} 殺獲勝`);
     e.tBL.classList.toggle('mine', s.myTeam === 'BL');
     e.tGR.classList.toggle('mine', s.myTeam === 'GR');
 
-    e.hpVal.textContent = Math.max(0, Math.ceil(s.hp));
-    e.arVal.textContent = Math.max(0, Math.ceil(s.armor));
+    setText(e.hpVal, Math.max(0, Math.ceil(s.hp)));
+    setText(e.arVal, Math.max(0, Math.ceil(s.armor)));
     e.hpBox.classList.toggle('low', s.hp <= 30 && s.alive);
     e.hpBox.style.setProperty('--fill', `${Math.max(0, Math.min(100, s.hp))}%`);
     e.arBox.style.setProperty('--fill', `${Math.max(0, Math.min(100, s.armor))}%`);
@@ -287,11 +298,11 @@ export class HUD {
     const dead = !s.alive && s.respawnIn > 0;
     e.center.classList.toggle('hidden', !dead);
     if (dead) {
-      e.cBig.innerHTML = s.killedBy || '你陣亡了';
-      e.cSmall.textContent = `${s.respawnIn.toFixed(1)} 秒後復活・按 B 換主武器`;
+      const message = s.killedBy || '你陣亡了'; if (this.deathMessage !== message) { e.cBig.innerHTML = message; this.deathMessage = message; }
+      setText(e.cSmall, `${s.respawnIn.toFixed(1)} 秒後復活・按 B 換主武器`);
     }
-    e.protect.textContent = s.protect > 0 && s.alive ? `出生保護 ${s.protect.toFixed(1)} 秒（開火即解除）` : '';
-    e.nameTip.textContent = s.aimName || '';
+    setText(e.protect, s.protect > 0 && s.alive ? `出生保護 ${s.protect.toFixed(1)} 秒（開火即解除）` : '');
+    setText(e.nameTip, s.aimName || '');
     e.nameTip.className = s.aimTeam || '';
     if (this.slotsT > 0) { this.slotsT -= dt; e.slots.style.opacity = Math.min(1, this.slotsT * 2); } else e.slots.style.opacity = 0;
   }
@@ -300,13 +311,13 @@ export class HUD {
     const e = this.el;
     if (!w) return;
     const d = w.def;
-    e.wName.textContent = d.hudName;
-    if (d.type === 'melee') { e.aMag.textContent = '∞'; e.aRes.textContent = ''; }
-    else { e.aMag.textContent = w.mag; e.aRes.textContent = d.type === 'grenade' ? '' : `/ ${w.reserve}`; }
+    setText(e.wName, d.hudName);
+    if (d.type === 'melee') { setText(e.aMag, '∞'); setText(e.aRes, ''); }
+    else { setText(e.aMag, w.mag); setText(e.aRes, d.type === 'grenade' ? '' : `/ ${w.reserve}`); }
     e.aMag.classList.toggle('low', d.mag > 1 && w.mag <= Math.ceil(d.mag * 0.2));
     if (this.icons[d.id] && e.wIcon.dataset.id !== d.id) { e.wIcon.src = this.icons[d.id]; e.wIcon.dataset.id = d.id; }
     const empty = d.mag > 1 && w.mag === 0;
-    e.aHint.textContent = w.reloading ? '換彈中…' : empty && w.reserve === 0 ? '彈藥耗盡' : empty ? '按 R 換彈' : '';
+    setText(e.aHint, w.reloading ? '換彈中…' : empty && w.reserve === 0 ? '彈藥耗盡' : empty ? '按 R 換彈' : '');
   }
 
   // 準星四條線隨散佈張開；狙擊槍、開鏡時不顯示
@@ -383,15 +394,15 @@ export class HUD {
   endScreen(win, score, actors, myId) {
     this.show('end');
     const e = this.el;
-    e.endRes.textContent = win === null ? '平手' : win ? '勝利' : '落敗';
+    setText(e.endRes, win === null ? '平手' : win ? '勝利' : '落敗');
     e.endRes.className = 'res ' + (win ? 'win' : 'lose');
-    e.endSc.textContent = `女生隊 ${score.BL} : ${score.GR} 男生隊`;
+    setText(e.endSc, `女生隊 ${score.BL} : ${score.GR} 男生隊`);
     const rating = (a) => a.stats.k * 2 - a.stats.d + a.stats.hs;
     const mvp = [...actors].sort((a, b) => rating(b) - rating(a))[0];
-    e.endMvp.textContent = mvp ? `本局 MVP：${mvp.name}（${mvp.stats.k} 殺／${mvp.stats.hs} 爆頭）` : '';
+    setText(e.endMvp, mvp ? `本局 MVP：${mvp.name}（${mvp.stats.k} 殺／${mvp.stats.hs} 爆頭）` : '');
     const me = actors.find((a) => a.id === myId);
     const acc = me?.stats.shots ? ((me.stats.hits / me.stats.shots) * 100).toFixed(1) : '0';
-    e.endMe.textContent = me ? `你的成績：${me.stats.k} 擊殺・${me.stats.d} 死亡・${me.stats.hs} 爆頭・命中率 ${acc}%` : '';
+    setText(e.endMe, me ? `你的成績：${me.stats.k} 擊殺・${me.stats.d} 死亡・${me.stats.hs} 爆頭・命中率 ${acc}%` : '');
     e.endTable.innerHTML = this.teamTables(actors, myId, ['k', 'd', 'hs'], (t) => TEAM_NAME[t]);
   }
 
@@ -406,7 +417,7 @@ export class HUD {
 
   drawRadar(me, actors = this.g.actors || []) {
     const ctx = this.radarCtx, cv = this.el.radar;
-    const W = Math.round(cv.clientWidth * 1.5), H = Math.round(cv.clientHeight * 1.5);
+    const W = this.radarWidth || 441, H = this.radarHeight || 441;
     if (cv.width !== W) cv.width = W;
     if (cv.height !== H) cv.height = H;
     ctx.clearRect(0, 0, W, H);
@@ -449,8 +460,10 @@ export class HUD {
     ctx.restore();
     // 視野扇形與自己的箭頭（固定在中央、朝上）
     const cx = W / 2, cy = H / 2;
-    const fan = ctx.createRadialGradient(cx, cy, 0, cx, cy, W * 0.45);
-    fan.addColorStop(0, 'rgba(255,240,180,.22)'); fan.addColorStop(1, 'rgba(255,240,180,0)');
+    const fan = this.radarGradient ||= (() => {
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, W * .45);
+      g.addColorStop(0, 'rgba(255,240,180,.22)'); g.addColorStop(1, 'rgba(255,240,180,0)'); return g;
+    })();
     ctx.fillStyle = fan;
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, W * 0.45, -Math.PI / 2 - 0.6, -Math.PI / 2 + 0.6); ctx.closePath(); ctx.fill();
     ctx.fillStyle = '#ffe066';

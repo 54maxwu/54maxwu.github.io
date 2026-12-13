@@ -198,6 +198,7 @@ kbd{font-family:var(--num);font-size:12px;padding:1px 7px;border-radius:4px;bord
 #loading .tip{max-width:70vw;text-align:center;font-size:13px;color:var(--chalk2)}
 
 .panel{width:min(520px,94vw);padding:24px}
+.panel,.board-frame{max-height:calc(100dvh - 24px);overflow-y:auto;overscroll-behavior:contain}
 .panel.wide{width:min(900px,96vw)}
 .panel h2{margin:0 0 14px;font-size:24px;letter-spacing:6px}
 .panel .sub{margin-bottom:14px;font-size:13px;color:var(--chalk2)}
@@ -279,6 +280,14 @@ kbd{font-family:var(--num);font-size:12px;padding:1px 7px;border-radius:4px;bord
  #menu .intro p{font-size:12px;margin:10px 0}
  #menu .keys{font-size:11px;gap:4px 8px}
  #menu .note{font-size:10px}
+}
+@media (max-height:520px){
+ #pause .panel{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 18px;padding:12px 18px}
+ #pause .panel h2,#pause .panel>.go{grid-column:1/-1}
+ #pause .panel h2{margin-bottom:4px;font-size:20px}
+ #pause .panel .opt{margin-bottom:4px}
+ #pause .panel .lab{margin-bottom:3px}
+ #pause .panel .go{padding:8px;margin-top:0}
 }
 /* 手機橫向把空間留給對局設定。 */
 @media (max-height:440px){

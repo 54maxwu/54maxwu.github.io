@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {FixedStep} from '../game-src/fixed-step.js';
 import {Player} from '../game-src/player.js';
 
-test('30, 60 and 144 FPS advance equal time with 10ms collision steps',()=>{
-  for (const fps of [30,60,144]) {
+test('20 through 240 FPS advance equal time with 10ms collision steps',()=>{
+  for (const fps of [20,30,60,144,240]) {
     const clock=new FixedStep();let elapsed=0,distance=0;
     for(let i=0;i<fps*10;i++)clock.advance(1/fps,dt=>{
       assert.equal(dt,.01);elapsed+=dt;distance+=6*dt;
@@ -14,10 +14,10 @@ test('30, 60 and 144 FPS advance equal time with 10ms collision steps',()=>{
 });
 test('stalls have bounded work, reset drops residual time and stopping aborts substeps',()=>{
   const clock=new FixedStep();let steps=0;
-  clock.advance(1,()=>{steps++;});assert.equal(steps,4);
+  clock.advance(1,()=>{steps++;});assert.equal(steps,10);
   clock.advance(.005,()=>{steps++;});clock.reset();
-  clock.advance(.005,()=>{steps++;});assert.equal(steps,4);
-  clock.advance(.04,()=>{steps++;return false;});assert.equal(steps,5);
+  clock.advance(.005,()=>{steps++;});assert.equal(steps,10);
+  clock.advance(.04,()=>{steps++;return false;});assert.equal(steps,11);
   assert.equal(clock.remaining,0);
 });
 test('input reset removes held keys, queued actions and pointer motion',()=>{

@@ -13,10 +13,10 @@ test('corrupt or obsolete saved settings cannot create invalid teams, weapons or
   assert.equal(opts.fov,100);assert.equal(opts.sens,.2);assert.equal(opts.vol,1);
 });
 
-test('performance report retains only the latest 300 samples after wraparound',()=>{
+test('performance report retains only the latest 1800 samples after wraparound',()=>{
   const stats=new PerformanceStats();
-  for(let i=0;i<700;i++)stats.add({frameMs:i});
-  const result=stats.report();assert.equal(result.samples,300);
-  assert.deepEqual(result.frameMs,{median:549,p95:684,max:699});
+  for(let i=0;i<2200;i++)stats.add({frameMs:i});
+  const result=stats.report();assert.equal(result.samples,1800);
+  assert.deepEqual(result.frameMs,{median:1299,p95:2109,p99:2181,max:2199});
   assert.equal(result.renderMs,null);
 });

@@ -265,6 +265,8 @@ export class Game {
       if (score > bestScore) { bestScore = score; best = p; }
     }
     a.spawn(best);
+    a.previousPosition?.copy(a.pos);
+    a.previousYaw = a.yaw;
     if (a instanceof Bot) a.onSpawn();
     if (a.isPlayer) {
       a.deathCam = null;
@@ -387,14 +389,20 @@ export class Game {
     if (this.playing && !this.paused && this.time > 3) this.renderer.samplePerformance(dt);
     dt = Math.min(dt, 0.1);   // 切回分頁時不要一次跳太多
     this.realTime += dt;
+    this.frameSimulationTime = 0;
     if (this.playing && !this.paused) {
       if (this.player) this.player.lookDX = this.player.lookDY = 0;
+      this.frameInput = true;
+      this.player.readLook();
       // 固定小步長模擬：手感不受幀率影響；最後一步才更新角色動畫
       this.fixedStep.advance(dt, (h, vis) => {
         if (!this.playing || this.paused) return false;
+        this.frameSimulationTime += h;
         this.simulate(h, vis);
         return this.playing && !this.paused;
       });
+      this.frameInput = false;
+      if (this.playing && !this.paused) this.player.updateCamera(dt);
     } else if (!this.playing) {
       // 選單背景：俯瞰校園
       const cam = this.renderer.camera, mc = this.map?.menuCam;
@@ -403,7 +411,7 @@ export class Game {
     }
     const simulationMs=performance.now()-simulationStart,renderStart=performance.now();
     this.renderFrame(dt);
-    (this.performanceStats??=new PerformanceStats()).add({frameMs,simulationMs,renderMs:performance.now()-renderStart,...this.renderer.lastWorldStats});
+    (this.performanceStats??=new PerformanceStats()).add({frameMs,simulationMs,renderMs:performance.now()-renderStart,...this.stageStats,...this.renderer.lastWorldStats});
   }
 
   // 除錯用：不渲染、直接快轉模擬
@@ -429,6 +437,10 @@ export class Game {
       this.timers.splice(i, 1);
       fn();
       if (!this.playing) return;
+    }
+    for (const a of this.actors) {
+      (a.previousPosition ??= a.pos.clone()).copy(a.pos);
+      a.previousYaw = a.yaw;
     }
     this.player.update(dt);
     for (const a of this.actors) if (!a.isPlayer) a.update(dt);
@@ -475,10 +487,16 @@ export class Game {
 
   renderFrame(dt) {
     const R = this.renderer, cam = R.camera, p = this.player;
+    // Interpolate presentation only; collisions, shots and replay records use canonical positions.
+    const interpolated = this.playing && !this.paused && p?.alive && !this.killReplay?.active;
+    const alpha = this.fixedStep ? this.fixedStep.remaining / this.fixedStep.step : 1;
     (this.distanceDetails??=new DistanceDetails(this.map.meshes||[])).update(dt,cam);
     if (p && this.playing) this.updateViewModel(this.paused?0:dt, p);
-    const physicsDt = this.paused ? 0 : dt;
+    const physicsDt = this.paused ? 0 : this.playing ? (this.frameSimulationTime ?? dt) : dt;
+    let stageStart = performance.now();
     this.fx.update(physicsDt, this.realTime, cam);
+    const effectsMs = performance.now() - stageStart;
+    stageStart = performance.now();
     this.env.update(dt, this.realTime, cam.position);
     this.map.update(physicsDt, this.realTime);
     if (this.playing && !this.paused) {
@@ -488,13 +506,33 @@ export class Game {
     this.updateRadarLabel(dt);
     audio.setListener(cam.position, _v.set(0, 0, -1).applyQuaternion(cam.quaternion), _u.set(0, 1, 0).applyQuaternion(cam.quaternion));
     audio.update(dt);
+    const mapMs = performance.now() - stageStart;
+    stageStart = performance.now();
     if (p && (this.playing || this.ended)) this.updateHUD(dt);
+    const hudMs = performance.now() - stageStart;
     this.updateScreenFx(this.paused ? 0 : dt);
+    stageStart = performance.now();
     if(this.killReplay?.update(dt)){
       this.vm.setVisible(false);
       const u=R.fx.uniforms,kr=this.killReplay;u.uDeath.value=0;u.uDamage.value=0;u.uLowHP.value=0;u.uConc.value=0;u.uVignette.value=.15;u.uCine.value=kr.cine;u.uFlash.value=kr.flash;
       R.render(kr.scene,kr.camera);
-    }else{R.fx.uniforms.uCine.value=0;R.render();}
+    }else{
+      if (interpolated) for (const a of this.actors) {
+        if (a.isPlayer || !a.alive || !a.previousPosition || a.previousPosition.distanceToSquared(a.pos) > 4) continue;
+        a.soldier.root.position.lerpVectors(a.previousPosition, a.pos, alpha);
+        const turn = Math.atan2(Math.sin(a.yaw-a.previousYaw), Math.cos(a.yaw-a.previousYaw));
+        a.soldier.root.rotation.y = a.previousYaw + turn * alpha;
+      }
+      R.fx.uniforms.uCine.value=0;R.render();
+    }
+    this.stageStats = {effectsMs,mapMs,hudMs,submitMs:performance.now()-stageStart};
+    if (interpolated) for (const a of this.actors) {
+      if (a.isPlayer || !a.alive || !a.previousPosition) continue;
+      a.soldier.root.position.copy(a.pos);
+      a.soldier.root.rotation.y = a.yaw;
+      a.soldier.root.updateMatrixWorld(true);
+    }
+    this.frameSimulationTime = undefined;
   }
 
   updateViewModel(dt, p) {
@@ -502,7 +540,7 @@ export class Game {
     if (this.frame % 6 === 0 || this.lightK === undefined) this.probeLight();
     const sunCam = _sun.copy(this.env.sunDir).applyQuaternion(_cameraInverse.copy(cam.quaternion).invert());
     this.vm.setVisible(p.alive && !(p.scoped && p.weapon.def.type === 'sniper'));
-    this.vm.update(dt, { ammo:p.weapon.mag, speed: p.speed || 0, onGround: p.onGround, crouch: p.crouch, lookDX: p.lookDX, lookDY: p.lookDY, sunDirCam: sunCam, light: this.lightK, indoor: this.indoorK > 0.5 });
+    this.vm.update(dt, { motion:this.opts.motion ?? 1, ammo:p.weapon.mag, speed: p.speed || 0, onGround: p.onGround, crouch: p.crouch, lookDX: p.lookDX, lookDY: p.lookDY, sunDirCam: sunCam, light: this.lightK, indoor: this.indoorK > 0.5 });
     R.vmScene.environmentIntensity = 0.75 * (0.35 + 0.65 * (1 - this.indoorK));
   }
 
@@ -547,7 +585,7 @@ export class Game {
     const suppression = (this.suppK || 0) * 0.28 * (this.suppT / 0.4);
     u.uTime.value = this.realTime;
     u.uDamage.value = this.dmgFlash;
-    u.uConc.value = alive ? Math.max(concussion, suppression) : 0;
+    u.uConc.value = alive ? Math.max(concussion, suppression) * (this.opts.motion ?? 1) : 0;
     u.uFlash.value = alive ? this.flash : 0;
     u.uLowHP.value = alive ? Math.max(0, (35 - p.hp) / 35) : 0;
     u.uDeath.value = dead ? Math.min(1, p.deadT * 2) : 0;
@@ -585,7 +623,11 @@ export class Game {
       yaw: p.yaw, respawnIn: p.respawnT, killedBy: this.killedBy, protect: p.protectT,
       aimName: aim?.name || '', aimTeam: aim?.team || '',
     });
-    this.hud.drawRadar(p, this.actors);
+    this.radarAcc = (this.radarAcc || 0) + dt;
+    if (this.radarAcc >= 1 / 30) {
+      this.radarAcc %= 1 / 30;
+      this.hud.drawRadar(p, this.actors);
+    }
     const tab = p.keys.has('Tab') && this.playing && !this.paused;
     if (tab !== this.boardShown || (tab && this.frame % 20 === 0)) {
       this.boardShown = tab;

@@ -1,4 +1,7 @@
 (() => {
+  var __defProp = Object.defineProperty;
+  var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
+  var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
   var __toBinary = Uint8Array.fromBase64 || /* @__PURE__ */ (() => {
     var table = new Uint8Array(128);
     for (var i = 0; i < 64; i++) table[i < 26 ? i + 65 : i < 52 ? i + 71 : i < 62 ? i - 4 : i * 4 - 205] = i;
@@ -17,7 +20,7 @@
 
   // game-src/fixed-step.js
   var FixedStep = class {
-    constructor(step = 0.01, limit = 4) {
+    constructor(step = 0.01, limit = 10) {
       this.step = step;
       this.limit = limit;
       this.reset();
@@ -33894,6 +33897,25 @@ void main() {
   // game-src/sfx.js
   var SFX = { ak47: ak47_default, awm: awm_default, bolt: bolt_default, boltback: boltback_default, boltfwd: boltfwd_default, collapse: collapse_default, deagle: deagle_default, dry: dry_default, explosion: explosion_default, explosion2: explosion2_default, glass: glass_default, glass2: glass2_default, impc: impc_default, impc2: impc2_default, impf: impf_default, impm: impm_default, knife: knife_default, land: land_default, m4a1: m4a1_default, m870: m870_default, magin: magin_default, magout: magout_default, mp5: mp5_default, pump: pump_default, shell: shell_default, step1: step1_default, step2: step2_default, step3: step3_default, step4: step4_default, tinnitus: tinnitus_default, whiz: whiz_default };
 
+  // game-src/audio-policy.js
+  var GUNS = /* @__PURE__ */ new Set(["ak47", "m4a1", "awm", "mp5", "m870", "deagle", "whiz", "explosion", "explosion2"]);
+  function soundPriority(name, distance, local) {
+    if (local) return 10;
+    const base = GUNS.has(name) ? 7 : name.startsWith("step") ? 5 : 3;
+    return base - Math.min(2, distance / 50);
+  }
+  function voiceVictim(active, priority) {
+    let index = -1, lowest = priority;
+    for (let i = 0; i < active.length; i++) {
+      if ((active[i].soundPriority ?? 0) <= lowest) {
+        if (index >= 0 && active[i].soundPriority === lowest) continue;
+        lowest = active[i].soundPriority ?? 0;
+        index = i;
+      }
+    }
+    return index;
+  }
+
   // game-src/audio.js
   var clamp2 = (v, a, b) => Math.max(a, Math.min(b, v));
   var pick = (...names) => names[Math.floor(Math.random() * names.length)];
@@ -33932,6 +33954,7 @@ void main() {
       this.listener = { x: 0, y: 0, z: 0 };
       this.lowHealth = false;
       this.nextBeat = 0;
+      this.debrisSounds = /* @__PURE__ */ new Map();
     }
     init(context) {
       if (this.ctx) {
@@ -33997,17 +34020,30 @@ void main() {
       if (!sample) return;
       if (pos && !finite3(pos)) pos = null;
       gain *= Math.pow(10, (CAL[name] || 0) / 20);
-      if (pos && Math.hypot(pos.x - this.listener.x, pos.y - this.listener.y, pos.z - this.listener.z) > 250) return;
-      while (this.active.length >= 48) this.active.shift().stop();
+      const distance = pos ? Math.hypot(pos.x - this.listener.x, pos.y - this.listener.y, pos.z - this.listener.z) : 0;
+      if (distance > 250) return;
+      if (pos && distance > 18 && ["collapse", "glass", "glass2", "impc", "impc2", "shell"].includes(name)) {
+        const key = `${name}:${Math.floor(pos.x / 8)}:${Math.floor(pos.z / 8)}`, now = this.ctx.currentTime;
+        if (now - (this.debrisSounds.get(key) ?? -Infinity) < 0.12) return;
+        if (this.debrisSounds.size >= 128) this.debrisSounds.delete(this.debrisSounds.keys().next().value);
+        this.debrisSounds.set(key, now);
+      }
+      const priority = soundPriority(name, distance, ui || !pos || distance < 3);
+      if (this.active.length >= 48) {
+        const victim = voiceVictim(this.active, priority);
+        if (victim < 0) return;
+        this.active.splice(victim, 1)[0].stop();
+      }
       const c = this.ctx, source = c.createBufferSource(), g = c.createGain(), nodes = [source, g];
       source.buffer = sample.buffer;
       source.playbackRate.value = rate;
       g.gain.value = gain;
       source.connect(g);
       let out = g;
+      source.soundPriority = priority;
       if (pos) {
         const pan = c.createPanner();
-        pan.panningModel = "HRTF";
+        pan.panningModel = distance > 35 ? "equalpower" : "HRTF";
         pan.distanceModel = "inverse";
         pan.refDistance = 4;
         pan.rolloffFactor = 1;
@@ -34598,13 +34634,13 @@ void main() {
     }
     add(sample) {
       this.samples[this.next] = sample;
-      this.next = (this.next + 1) % 300;
+      this.next = (this.next + 1) % 1800;
     }
     report() {
-      const out = { samples: this.samples.length };
-      for (const key of ["frameMs", "simulationMs", "renderMs", "calls", "triangles"]) {
+      const out = { samples: this.samples.length, over33ms: this.samples.filter((s) => s.frameMs > 33.34).length, over50ms: this.samples.filter((s) => s.frameMs > 50).length };
+      for (const key of ["frameMs", "simulationMs", "renderMs", "effectsMs", "mapMs", "hudMs", "submitMs", "calls", "triangles"]) {
         const a = this.samples.map((s) => s[key]).filter(Number.isFinite).sort((a2, b) => a2 - b);
-        out[key] = a.length ? { median: a[Math.floor((a.length - 1) * 0.5)], p95: a[Math.floor((a.length - 1) * 0.95)], max: a.at(-1) } : null;
+        out[key] = a.length ? { median: a[Math.floor((a.length - 1) * 0.5)], p95: a[Math.floor((a.length - 1) * 0.95)], p99: a[Math.floor((a.length - 1) * 0.99)], max: a.at(-1) } : null;
       }
       return out;
     }
@@ -39226,14 +39262,15 @@ void main() {
   var KIND_COL = { brick: [0.66, 0.36, 0.28], granite: [0.52, 0.51, 0.49], plaster: [0.9, 0.88, 0.84], white: [0.9, 0.88, 0.84], beige: [0.88, 0.8, 0.64], wood: [0.5, 0.36, 0.22], board: [0.2, 0.32, 0.26], bark: [0.4, 0.3, 0.22], tree: [0.4, 0.3, 0.22], green: [0.18, 0.42, 0.3], red: [0.7, 0.2, 0.18], blue: [0.2, 0.35, 0.65], yellow: [0.85, 0.68, 0.25], concrete: [0.72, 0.7, 0.66], stone: [0.7, 0.68, 0.63], quarry: [0.6, 0.36, 0.29], terrazzo: [0.8, 0.76, 0.7], pebble: [0.6, 0.57, 0.52], roof: [0.6, 0.25, 0.18] };
   var STONY = /* @__PURE__ */ new Set(["brick", "granite", "plaster", "white", "beige", "concrete", "stone", "quarry", "terrazzo", "pebble", "roof"]);
   var RC = /* @__PURE__ */ new Set(["concrete", "granite", "stone", "white", "beige"]);
-  var StaticSet = class {
+  var _StaticSet = class _StaticSet {
     constructor(scene, geo, mat, max, shadow, lifetime = Infinity) {
       this.max = max;
       this.items = [];
       this.dirty = false;
       this.lifetime = lifetime;
       this.time = 0;
-      this.nextRefresh = 0;
+      this.nextRefresh = _StaticSet.phase++ % 3 / 12;
+      this.lastCamera = new Vector3(Infinity, Infinity, Infinity);
       this.mesh = new InstancedMesh(geo, mat, max);
       this.mesh.count = 0;
       this.mesh.frustumCulled = false;
@@ -39262,11 +39299,15 @@ void main() {
       this.time += dt;
       if (this.time >= this.nextRefresh) {
         this.nextRefresh = this.time + 0.25;
-        this.items = this.items.filter((it) => this.time - it.born < this.lifetime);
-        this.dirty = true;
+        if (Number.isFinite(this.lifetime) && this.items.some((it) => this.time - it.born >= this.lifetime - 5)) {
+          this.items = this.items.filter((it) => this.time - it.born < this.lifetime);
+          this.dirty = true;
+        }
+        if (camera && this.lastCamera.distanceToSquared(camera.position) >= 1) this.dirty = true;
       }
       if (!this.dirty) return;
       this.dirty = false;
+      if (camera) this.lastCamera.copy(camera.position);
       const D2 = this._d, M = this.mesh;
       let count = 0;
       for (let i = 0; i < this.items.length; i++) {
@@ -39282,10 +39323,18 @@ void main() {
         count++;
       }
       M.count = count;
+      M.instanceMatrix.clearUpdateRanges();
+      M.instanceMatrix.addUpdateRange(0, count * 16);
       M.instanceMatrix.needsUpdate = true;
-      if (M.instanceColor) M.instanceColor.needsUpdate = true;
+      if (M.instanceColor) {
+        M.instanceColor.clearUpdateRanges();
+        M.instanceColor.addUpdateRange(0, count * 3);
+        M.instanceColor.needsUpdate = true;
+      }
     }
   };
+  __publicField(_StaticSet, "phase", 0);
+  var StaticSet = _StaticSet;
   var Effects = class {
     rocketLaunch(...args) {
       return rocketEffects.rocketLaunch.apply(this, args);
@@ -40770,17 +40819,18 @@ void main() {
       if (!this.cur) return;
       const id = this.id, h = HOLD[id] || HOLD.ak47;
       const kz = this.kickZ.step(dt), kr = this.kickR.step(dt);
-      const tx = MathUtils.clamp(-st.lookDX * 55e-5, -0.05, 0.05);
-      const ty = MathUtils.clamp(st.lookDY * 55e-5, -0.04, 0.04);
+      const motion = st.motion ?? 1;
+      const tx = MathUtils.clamp(-st.lookDX * 55e-5, -0.05, 0.05) * motion;
+      const ty = MathUtils.clamp(st.lookDY * 55e-5, -0.04, 0.04) * motion;
       const follow = Math.min(1, dt * 9);
       this.sway.x += (tx - this.sway.x) * follow;
       this.sway.y += (ty - this.sway.y) * follow;
       const walking = st.onGround && st.speed > 0.5;
       this.bobAmt += ((walking ? Math.min(1, st.speed / 6) : 0) - this.bobAmt) * Math.min(1, dt * 6);
       this.bobPhase += dt * (5 + st.speed * 1.2) * (walking ? 1 : 0.3);
-      const bobX = Math.sin(this.bobPhase) * 0.011 * this.bobAmt;
-      const bobY = -Math.abs(Math.cos(this.bobPhase)) * 9e-3 * this.bobAmt;
-      const breath = Math.sin(this.t * 1.6) * 18e-4;
+      const bobX = Math.sin(this.bobPhase) * 0.011 * this.bobAmt * motion;
+      const bobY = -Math.abs(Math.cos(this.bobPhase)) * 9e-3 * this.bobAmt * motion;
+      const breath = Math.sin(this.t * 1.6) * 18e-4 * motion;
       this.draw = Math.min(1, this.draw + dt / this.drawDur);
       const lower = 1 - smooth2(this.draw);
       let x = h.p[0] + bobX + this.sway.x;
@@ -40879,11 +40929,11 @@ void main() {
 
   // game-src/options.js
   function normalizeOptions(raw, touch = false) {
-    const defaults = { team: "BL", primary: "ak47", size: 4, diff: "normal", goal: 50, tod: "day", quality: touch ? "low" : "high", sens: 1, fov: 78, vol: 0.8 };
+    const defaults = { team: "BL", primary: "ak47", size: 4, diff: "normal", goal: 50, tod: "day", quality: touch ? "low" : "high", sens: 1, fov: 78, vol: 0.8, motion: 1 };
     const choices = { team: ["BL", "GR"], primary: PRIMARIES, size: [4, 6, 8], diff: ["easy", "normal", "hard", "hell"], goal: [30, 50, 100], tod: ["day", "dusk"], quality: ["low", "medium", "high"] };
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaults;
     for (const [key, values] of Object.entries(choices)) if (values.includes(raw[key])) defaults[key] = raw[key];
-    for (const [key, min, max] of [["sens", 0.2, 3], ["fov", 65, 100], ["vol", 0, 1]]) {
+    for (const [key, min, max] of [["sens", 0.2, 3], ["fov", 65, 100], ["vol", 0, 1], ["motion", 0, 1]]) {
       if (typeof raw[key] === "number" && Number.isFinite(raw[key])) defaults[key] = Math.max(min, Math.min(max, raw[key]));
     }
     return defaults;
@@ -40893,6 +40943,10 @@ void main() {
   var TEAM_NAME = { BL: "\u5973\u751F\u968A", GR: "\u7537\u751F\u968A" };
   var OPTS_KEY = "sy_campus_opts";
   var $ = (sel, root = document) => root.querySelector(sel);
+  function setText(el2, value) {
+    const text = String(value);
+    if (el2.textContent !== text) el2.textContent = text;
+  }
   var esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   var svgURL = (svg) => "data:image/svg+xml;utf8," + encodeURIComponent(svg);
   var ICON_HEADSHOT = svgURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="12" fill="none" stroke="#ff5a4a" stroke-width="3"/><path d="M20 3v9M20 28v9M3 20h9M28 20h9" stroke="#ff5a4a" stroke-width="3"/><circle cx="20" cy="20" r="4" fill="#ff5a4a"/></svg>');
@@ -40924,6 +40978,7 @@ void main() {
   var SENS = field("\u6ED1\u9F20\u9748\u654F\u5EA6", slider("sens", 0.2, 3, 0.05));
   var FOV = field("\u8996\u91CE FOV", slider("fov", 65, 100, 1));
   var VOL = field("\u97F3\u91CF", slider("vol", 0, 1, 0.05));
+  var MOTION = field("\u93E1\u982D\u6643\u52D5\uFF0F\u9707\u52D5", slider("motion", 0, 1, 0.05));
   var TOD = field("\u6642\u9593", seg("tod", [["day", "\u767D\u5929"], ["dusk", "\u9EC3\u660F"]]));
   var TEMPLATE = `
 <div id="hud" class="hidden">
@@ -40987,7 +41042,7 @@ void main() {
         ${TOD}
         ${field("\u756B\u8CEA", seg("quality", [["low", "\u6D41\u66A2"], ["medium", "\u5747\u8861"], ["high", "\u6975\u81F4"]]))}
       </div>
-      <div class="row3">${field("\u9748\u654F\u5EA6", slider("sens", 0.2, 3, 0.05))}${FOV}${VOL}</div>
+      <div class="row3">${field("\u9748\u654F\u5EA6", slider("sens", 0.2, 3, 0.05))}${FOV}${VOL}</div>${MOTION}
       <button class="go" id="btnStart">\u958B\u59CB\u4E0A\u8AB2</button>
       <div class="note">\u6309\u4E0B\u958B\u59CB\u5F8C\u6ED1\u9F20\u6703\u88AB\u9396\u5B9A\uFF0C\u6309 Esc \u66AB\u505C\u3002\u5207\u63DB\u756B\u8CEA\u6703\u91CD\u65B0\u8F09\u5165\u9801\u9762\u3002</div>
     </section>
@@ -40995,7 +41050,7 @@ void main() {
 </div>
 
 <div id="pause" class="screen hidden"><div class="panel"><h2>\u4E0B\u8AB2\u6642\u9593</h2>
-  ${SENS}${FOV}${VOL}${TOD}
+  ${SENS}${FOV}${VOL}${MOTION}${TOD}
   <button class="go" id="btnResume">\u7E7C\u7E8C</button>
   <button class="go sec" id="btnQuit">\u56DE\u4E3B\u9078\u55AE</button>
 </div></div>
@@ -41027,6 +41082,13 @@ void main() {
       this.toastT = 0;
       this.slotsT = 0;
       this.radarCtx = this.el.radar.getContext("2d");
+      this.resizeRadar = () => {
+        const cv = this.el.radar;
+        this.radarWidth = Math.max(1, Math.round(cv.clientWidth * 1.5));
+        this.radarHeight = Math.max(1, Math.round(cv.clientHeight * 1.5));
+        this.radarGradient = null;
+      };
+      addEventListener("resize", this.resizeRadar);
       const touch = matchMedia("(pointer:coarse)").matches;
       this.opts = normalizeOptions(null, touch);
       try {
@@ -41109,6 +41171,7 @@ void main() {
       if (name === "menu" || name === "pause") this.syncControls();
       for (const n of ["menu", "pause", "end", "loadout", "loading"]) this.el[n].classList.toggle("hidden", n !== name);
       this.el.hud.classList.toggle("hidden", name === "menu" || name === "loading" || name === "end");
+      if (!this.el.hud.classList.contains("hidden")) this.resizeRadar();
     }
     loading(p, text) {
       this.el.loadBar.style.width = `${Math.round(p * 100)}%`;
@@ -41118,15 +41181,15 @@ void main() {
     // state：score timeLeft goal myTeam hp armor alive weapon scoped spreadPx yaw respawnIn killedBy protect aimName aimTeam
     update(dt, s) {
       const e = this.el;
-      e.sBL.textContent = s.score.BL;
-      e.sGR.textContent = s.score.GR;
+      setText(e.sBL, s.score.BL);
+      setText(e.sGR, s.score.GR);
       const left = Math.max(0, s.timeLeft), m = Math.floor(left / 60), sec = Math.floor(left % 60);
-      e.sTime.textContent = `${m}:${String(sec).padStart(2, "0")}`;
-      e.sGoal.textContent = `\u5148\u5230 ${s.goal} \u6BBA\u7372\u52DD`;
+      setText(e.sTime, `${m}:${String(sec).padStart(2, "0")}`);
+      setText(e.sGoal, `\u5148\u5230 ${s.goal} \u6BBA\u7372\u52DD`);
       e.tBL.classList.toggle("mine", s.myTeam === "BL");
       e.tGR.classList.toggle("mine", s.myTeam === "GR");
-      e.hpVal.textContent = Math.max(0, Math.ceil(s.hp));
-      e.arVal.textContent = Math.max(0, Math.ceil(s.armor));
+      setText(e.hpVal, Math.max(0, Math.ceil(s.hp)));
+      setText(e.arVal, Math.max(0, Math.ceil(s.armor)));
       e.hpBox.classList.toggle("low", s.hp <= 30 && s.alive);
       e.hpBox.style.setProperty("--fill", `${Math.max(0, Math.min(100, s.hp))}%`);
       e.arBox.style.setProperty("--fill", `${Math.max(0, Math.min(100, s.armor))}%`);
@@ -41149,11 +41212,15 @@ void main() {
       const dead = !s.alive && s.respawnIn > 0;
       e.center.classList.toggle("hidden", !dead);
       if (dead) {
-        e.cBig.innerHTML = s.killedBy || "\u4F60\u9663\u4EA1\u4E86";
-        e.cSmall.textContent = `${s.respawnIn.toFixed(1)} \u79D2\u5F8C\u5FA9\u6D3B\u30FB\u6309 B \u63DB\u4E3B\u6B66\u5668`;
+        const message = s.killedBy || "\u4F60\u9663\u4EA1\u4E86";
+        if (this.deathMessage !== message) {
+          e.cBig.innerHTML = message;
+          this.deathMessage = message;
+        }
+        setText(e.cSmall, `${s.respawnIn.toFixed(1)} \u79D2\u5F8C\u5FA9\u6D3B\u30FB\u6309 B \u63DB\u4E3B\u6B66\u5668`);
       }
-      e.protect.textContent = s.protect > 0 && s.alive ? `\u51FA\u751F\u4FDD\u8B77 ${s.protect.toFixed(1)} \u79D2\uFF08\u958B\u706B\u5373\u89E3\u9664\uFF09` : "";
-      e.nameTip.textContent = s.aimName || "";
+      setText(e.protect, s.protect > 0 && s.alive ? `\u51FA\u751F\u4FDD\u8B77 ${s.protect.toFixed(1)} \u79D2\uFF08\u958B\u706B\u5373\u89E3\u9664\uFF09` : "");
+      setText(e.nameTip, s.aimName || "");
       e.nameTip.className = s.aimTeam || "";
       if (this.slotsT > 0) {
         this.slotsT -= dt;
@@ -41164,13 +41231,13 @@ void main() {
       const e = this.el;
       if (!w) return;
       const d = w.def;
-      e.wName.textContent = d.hudName;
+      setText(e.wName, d.hudName);
       if (d.type === "melee") {
-        e.aMag.textContent = "\u221E";
-        e.aRes.textContent = "";
+        setText(e.aMag, "\u221E");
+        setText(e.aRes, "");
       } else {
-        e.aMag.textContent = w.mag;
-        e.aRes.textContent = d.type === "grenade" ? "" : `/ ${w.reserve}`;
+        setText(e.aMag, w.mag);
+        setText(e.aRes, d.type === "grenade" ? "" : `/ ${w.reserve}`);
       }
       e.aMag.classList.toggle("low", d.mag > 1 && w.mag <= Math.ceil(d.mag * 0.2));
       if (this.icons[d.id] && e.wIcon.dataset.id !== d.id) {
@@ -41178,7 +41245,7 @@ void main() {
         e.wIcon.dataset.id = d.id;
       }
       const empty = d.mag > 1 && w.mag === 0;
-      e.aHint.textContent = w.reloading ? "\u63DB\u5F48\u4E2D\u2026" : empty && w.reserve === 0 ? "\u5F48\u85E5\u8017\u76E1" : empty ? "\u6309 R \u63DB\u5F48" : "";
+      setText(e.aHint, w.reloading ? "\u63DB\u5F48\u4E2D\u2026" : empty && w.reserve === 0 ? "\u5F48\u85E5\u8017\u76E1" : empty ? "\u6309 R \u63DB\u5F48" : "");
     }
     // 準星四條線隨散佈張開；狙擊槍、開鏡時不顯示
     updateCrosshair(s) {
@@ -41240,15 +41307,15 @@ void main() {
     endScreen(win, score, actors, myId) {
       this.show("end");
       const e = this.el;
-      e.endRes.textContent = win === null ? "\u5E73\u624B" : win ? "\u52DD\u5229" : "\u843D\u6557";
+      setText(e.endRes, win === null ? "\u5E73\u624B" : win ? "\u52DD\u5229" : "\u843D\u6557");
       e.endRes.className = "res " + (win ? "win" : "lose");
-      e.endSc.textContent = `\u5973\u751F\u968A ${score.BL} : ${score.GR} \u7537\u751F\u968A`;
+      setText(e.endSc, `\u5973\u751F\u968A ${score.BL} : ${score.GR} \u7537\u751F\u968A`);
       const rating = (a) => a.stats.k * 2 - a.stats.d + a.stats.hs;
       const mvp = [...actors].sort((a, b) => rating(b) - rating(a))[0];
-      e.endMvp.textContent = mvp ? `\u672C\u5C40 MVP\uFF1A${mvp.name}\uFF08${mvp.stats.k} \u6BBA\uFF0F${mvp.stats.hs} \u7206\u982D\uFF09` : "";
+      setText(e.endMvp, mvp ? `\u672C\u5C40 MVP\uFF1A${mvp.name}\uFF08${mvp.stats.k} \u6BBA\uFF0F${mvp.stats.hs} \u7206\u982D\uFF09` : "");
       const me = actors.find((a) => a.id === myId);
       const acc = me?.stats.shots ? (me.stats.hits / me.stats.shots * 100).toFixed(1) : "0";
-      e.endMe.textContent = me ? `\u4F60\u7684\u6210\u7E3E\uFF1A${me.stats.k} \u64CA\u6BBA\u30FB${me.stats.d} \u6B7B\u4EA1\u30FB${me.stats.hs} \u7206\u982D\u30FB\u547D\u4E2D\u7387 ${acc}%` : "";
+      setText(e.endMe, me ? `\u4F60\u7684\u6210\u7E3E\uFF1A${me.stats.k} \u64CA\u6BBA\u30FB${me.stats.d} \u6B7B\u4EA1\u30FB${me.stats.hs} \u7206\u982D\u30FB\u547D\u4E2D\u7387 ${acc}%` : "");
       e.endTable.innerHTML = this.teamTables(actors, myId, ["k", "d", "hs"], (t) => TEAM_NAME[t]);
     }
     // ───────── 小地圖 ─────────
@@ -41260,7 +41327,7 @@ void main() {
     }
     drawRadar(me, actors = this.g.actors || []) {
       const ctx = this.radarCtx, cv = this.el.radar;
-      const W = Math.round(cv.clientWidth * 1.5), H = Math.round(cv.clientHeight * 1.5);
+      const W = this.radarWidth || 441, H = this.radarHeight || 441;
       if (cv.width !== W) cv.width = W;
       if (cv.height !== H) cv.height = H;
       ctx.clearRect(0, 0, W, H);
@@ -41318,9 +41385,12 @@ void main() {
       }
       ctx.restore();
       const cx = W / 2, cy = H / 2;
-      const fan = ctx.createRadialGradient(cx, cy, 0, cx, cy, W * 0.45);
-      fan.addColorStop(0, "rgba(255,240,180,.22)");
-      fan.addColorStop(1, "rgba(255,240,180,0)");
+      const fan = this.radarGradient || (this.radarGradient = (() => {
+        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, W * 0.45);
+        g.addColorStop(0, "rgba(255,240,180,.22)");
+        g.addColorStop(1, "rgba(255,240,180,0)");
+        return g;
+      })());
       ctx.fillStyle = fan;
       ctx.beginPath();
       ctx.moveTo(cx, cy);
@@ -42227,6 +42297,8 @@ void main() {
       this.soldier.setWeapon(this.primary);
     }
     spawn(sp) {
+      this.coyote = this.jumpBuffer = 0;
+      this.jumpHeld = false;
       this.weaponAction = (this.weaponAction || 0) + 1;
       this.speed = 0;
       this.walk = false;
@@ -42296,6 +42368,15 @@ void main() {
         this.slideT -= dt;
         if (!this.crouch || !this.onGround || Math.hypot(this.vel.x, this.vel.z) < SLIDE_MIN) this.slideT = 0;
       }
+      if (this.isPlayer) {
+        this.coyote = this.onGround ? 0.08 : Math.max(0, (this.coyote || 0) - dt);
+        if (!this.onGround && jump && this.coyote > 0 && this.jumpCD <= 0) {
+          this.vel.y = JUMP_SPEED;
+          this.jumpCD = 0.35;
+          this.coyote = this.jumpBuffer = 0;
+          this.game.onJump(this);
+        }
+      }
       if (this.onGround) this.groundMove(dt, dirX, dirZ, wishSpeed, jump);
       else this.accelerate(dt, dirX, dirZ, Math.min(wishSpeed, AIR_MAX), AIR_ACCEL);
       this.vel.y -= GRAVITY * dt;
@@ -42345,6 +42426,7 @@ void main() {
         this.onGround = false;
         this.jumpCD = 0.35;
         this.slideT = 0;
+        this.coyote = this.jumpBuffer = 0;
         this.game.onJump(this);
       }
     }
@@ -42717,6 +42799,8 @@ void main() {
       }, { passive: true });
     }
     resetInput() {
+      this.jumpHeld = false;
+      this.jumpBuffer = this.coyote = 0;
       this.keys.clear();
       this.pressed.clear();
       Object.assign(this.mouse, { l: false, r: false, lp: false, rp: false, dx: 0, dy: 0, wheel: 0 });
@@ -42729,7 +42813,7 @@ void main() {
       this.pressed.delete(code);
       return had;
     }
-    update(dt) {
+    readLook() {
       const g = this.game;
       let dx = this.mouse.dx, dy = this.mouse.dy;
       this.mouse.dx = this.mouse.dy = 0;
@@ -42745,6 +42829,12 @@ void main() {
         const k = g.opts.sens * MOUSE_SENS * zoomK;
         this.yaw -= dx * k;
         this.pitch = MathUtils.clamp(this.pitch - dy * k, -1.5, 1.5);
+      }
+    }
+    update(dt) {
+      const g = this.game;
+      if (!g.frameInput) this.readLook();
+      if (this.alive) {
         this.readMovement(dt);
         if (this.alive) this.readWeapon(dt);
         if (this.consumePressed("KeyF")) g.vm.inspect();
@@ -42754,7 +42844,7 @@ void main() {
       }
       if (this.consumePressed("KeyB")) g.toggleLoadout();
       this.pressed.clear();
-      this.updateCamera(dt);
+      if (!g.frameInput) this.updateCamera(dt);
     }
     readMovement(dt) {
       let fwd = this.touch.mz, right = this.touch.mx;
@@ -42770,7 +42860,11 @@ void main() {
       const s = Math.sin(this.yaw), c = Math.cos(this.yaw);
       const wx = -s * fwd + c * right, wz = -c * fwd - s * right;
       const K = this.keys;
-      const jump = K.has("Space") || this.touch.jump;
+      const heldJump = K.has("Space");
+      if (heldJump && !this.jumpHeld || this.touch.jump) this.jumpBuffer = 0.1;
+      this.jumpHeld = heldJump;
+      const jump = heldJump || (this.jumpBuffer || 0) > 0;
+      this.jumpBuffer = Math.max(0, (this.jumpBuffer || 0) - dt);
       const crouch = K.has("ControlLeft") || K.has("ControlRight") || this.touch.crouch;
       this.walk = K.has("ShiftLeft") || K.has("ShiftRight");
       this.move(dt, wx, wz, jump, crouch, this.walk);
@@ -42837,11 +42931,12 @@ void main() {
       const sp = this.onGround ? this.speed : 0;
       if (sp > 0.5) this.bobT += dt * (6 + sp * 0.9);
       const amt = Math.min(1, sp / 6) * (this.scoped ? 0.2 : 1);
-      const bobY = Math.abs(Math.sin(this.bobT)) * 0.028 * amt;
-      const bobX = Math.cos(this.bobT) * 0.012 * amt;
+      const motion = g.opts.motion ?? 1;
+      const bobY = Math.abs(Math.sin(this.bobT)) * 0.028 * amt * motion;
+      const bobX = Math.cos(this.bobT) * 0.012 * amt * motion;
       if (this.landed && this.landSpeed > 3) this.land = Math.min(0.14, this.landSpeed * 0.012);
       this.land *= Math.exp(-dt * 7);
-      const shake = g.fx.shake * 0.06;
+      const shake = g.fx.shake * 0.06 * motion;
       const jitter = () => (Math.random() - 0.5) * shake;
       this.eye(cam.position);
       this.stepOffset = Math.min(0.35, (this.stepOffset || 0) + (this.stepped || 0));
@@ -42850,13 +42945,13 @@ void main() {
       cam.position.y -= this.stepOffset;
       const s = Math.sin(this.yaw), c = Math.cos(this.yaw);
       cam.position.x += c * bobX + jitter();
-      cam.position.y += bobY - this.land + jitter();
+      cam.position.y += bobY - this.land * motion + jitter();
       cam.position.z += -s * bobX;
       const strafe = (this.keys.has("KeyA") ? 1 : 0) - (this.keys.has("KeyD") ? 1 : 0);
       const rollTarget = strafe * 8e-3 + (this.slideT > 0 ? 0.05 : 0);
       this.camRoll += (rollTarget - this.camRoll) * Math.min(1, dt * 6);
       cam.rotation.order = "YXZ";
-      cam.rotation.set(this.pitch + this.punchP * 0.75 + this.aimPunch, this.yaw + this.punchY * 0.75, this.camRoll);
+      cam.rotation.set(this.pitch + this.punchP * 0.75 + this.aimPunch, this.yaw + this.punchY * 0.75, this.camRoll * motion);
       const w = this.weapon;
       const fov2 = w && w.def.type === "sniper" && this.scoped ? w.def.zoom[this.scoped - 1] : g.opts.fov;
       setCameraFov(cam, cam.fov + (fov2 - cam.fov) * (this.scoped ? 1 : Math.min(1, dt * 10)), fov2);
@@ -44951,6 +45046,8 @@ void main() {
         }
       }
       a.spawn(best);
+      a.previousPosition?.copy(a.pos);
+      a.previousYaw = a.yaw;
       if (a instanceof Bot) a.onSpawn();
       if (a.isPlayer) {
         a.deathCam = null;
@@ -45107,13 +45204,19 @@ void main() {
       if (this.playing && !this.paused && this.time > 3) this.renderer.samplePerformance(dt);
       dt = Math.min(dt, 0.1);
       this.realTime += dt;
+      this.frameSimulationTime = 0;
       if (this.playing && !this.paused) {
         if (this.player) this.player.lookDX = this.player.lookDY = 0;
+        this.frameInput = true;
+        this.player.readLook();
         this.fixedStep.advance(dt, (h, vis) => {
           if (!this.playing || this.paused) return false;
+          this.frameSimulationTime += h;
           this.simulate(h, vis);
           return this.playing && !this.paused;
         });
+        this.frameInput = false;
+        if (this.playing && !this.paused) this.player.updateCamera(dt);
       } else if (!this.playing) {
         const cam = this.renderer.camera, mc = this.map?.menuCam;
         if (mc) {
@@ -45127,7 +45230,7 @@ void main() {
       }
       const simulationMs = performance.now() - simulationStart, renderStart = performance.now();
       this.renderFrame(dt);
-      (this.performanceStats ?? (this.performanceStats = new PerformanceStats())).add({ frameMs, simulationMs, renderMs: performance.now() - renderStart, ...this.renderer.lastWorldStats });
+      (this.performanceStats ?? (this.performanceStats = new PerformanceStats())).add({ frameMs, simulationMs, renderMs: performance.now() - renderStart, ...this.stageStats, ...this.renderer.lastWorldStats });
     }
     // 除錯用：不渲染、直接快轉模擬
     fastForward(seconds, step = 1 / 30) {
@@ -45152,6 +45255,10 @@ void main() {
         this.timers.splice(i, 1);
         fn();
         if (!this.playing) return;
+      }
+      for (const a of this.actors) {
+        (a.previousPosition ?? (a.previousPosition = a.pos.clone())).copy(a.pos);
+        a.previousYaw = a.yaw;
       }
       this.player.update(dt);
       for (const a of this.actors) if (!a.isPlayer) a.update(dt);
@@ -45203,10 +45310,15 @@ void main() {
     // ───────── 每幀輸出 ─────────
     renderFrame(dt) {
       const R = this.renderer, cam = R.camera, p = this.player;
+      const interpolated = this.playing && !this.paused && p?.alive && !this.killReplay?.active;
+      const alpha = this.fixedStep ? this.fixedStep.remaining / this.fixedStep.step : 1;
       (this.distanceDetails ?? (this.distanceDetails = new DistanceDetails(this.map.meshes || []))).update(dt, cam);
       if (p && this.playing) this.updateViewModel(this.paused ? 0 : dt, p);
-      const physicsDt = this.paused ? 0 : dt;
+      const physicsDt = this.paused ? 0 : this.playing ? this.frameSimulationTime ?? dt : dt;
+      let stageStart = performance.now();
       this.fx.update(physicsDt, this.realTime, cam);
+      const effectsMs = performance.now() - stageStart;
+      stageStart = performance.now();
       this.env.update(dt, this.realTime, cam.position);
       this.map.update(physicsDt, this.realTime);
       if (this.playing && !this.paused) {
@@ -45216,8 +45328,12 @@ void main() {
       this.updateRadarLabel(dt);
       audio.setListener(cam.position, _v4.set(0, 0, -1).applyQuaternion(cam.quaternion), _u.set(0, 1, 0).applyQuaternion(cam.quaternion));
       audio.update(dt);
+      const mapMs = performance.now() - stageStart;
+      stageStart = performance.now();
       if (p && (this.playing || this.ended)) this.updateHUD(dt);
+      const hudMs = performance.now() - stageStart;
       this.updateScreenFx(this.paused ? 0 : dt);
+      stageStart = performance.now();
       if (this.killReplay?.update(dt)) {
         this.vm.setVisible(false);
         const u = R.fx.uniforms, kr = this.killReplay;
@@ -45230,16 +45346,30 @@ void main() {
         u.uFlash.value = kr.flash;
         R.render(kr.scene, kr.camera);
       } else {
+        if (interpolated) for (const a of this.actors) {
+          if (a.isPlayer || !a.alive || !a.previousPosition || a.previousPosition.distanceToSquared(a.pos) > 4) continue;
+          a.soldier.root.position.lerpVectors(a.previousPosition, a.pos, alpha);
+          const turn = Math.atan2(Math.sin(a.yaw - a.previousYaw), Math.cos(a.yaw - a.previousYaw));
+          a.soldier.root.rotation.y = a.previousYaw + turn * alpha;
+        }
         R.fx.uniforms.uCine.value = 0;
         R.render();
       }
+      this.stageStats = { effectsMs, mapMs, hudMs, submitMs: performance.now() - stageStart };
+      if (interpolated) for (const a of this.actors) {
+        if (a.isPlayer || !a.alive || !a.previousPosition) continue;
+        a.soldier.root.position.copy(a.pos);
+        a.soldier.root.rotation.y = a.yaw;
+        a.soldier.root.updateMatrixWorld(true);
+      }
+      this.frameSimulationTime = void 0;
     }
     updateViewModel(dt, p) {
       const R = this.renderer, cam = R.camera;
       if (this.frame % 6 === 0 || this.lightK === void 0) this.probeLight();
       const sunCam = _sun.copy(this.env.sunDir).applyQuaternion(_cameraInverse.copy(cam.quaternion).invert());
       this.vm.setVisible(p.alive && !(p.scoped && p.weapon.def.type === "sniper"));
-      this.vm.update(dt, { ammo: p.weapon.mag, speed: p.speed || 0, onGround: p.onGround, crouch: p.crouch, lookDX: p.lookDX, lookDY: p.lookDY, sunDirCam: sunCam, light: this.lightK, indoor: this.indoorK > 0.5 });
+      this.vm.update(dt, { motion: this.opts.motion ?? 1, ammo: p.weapon.mag, speed: p.speed || 0, onGround: p.onGround, crouch: p.crouch, lookDX: p.lookDX, lookDY: p.lookDY, sunDirCam: sunCam, light: this.lightK, indoor: this.indoorK > 0.5 });
       R.vmScene.environmentIntensity = 0.75 * (0.35 + 0.65 * (1 - this.indoorK));
     }
     // 手上的槍要跟環境一樣亮：太陽被擋住就變暗，頭頂有遮蔽算室內
@@ -45284,7 +45414,7 @@ void main() {
       const suppression = (this.suppK || 0) * 0.28 * (this.suppT / 0.4);
       u.uTime.value = this.realTime;
       u.uDamage.value = this.dmgFlash;
-      u.uConc.value = alive ? Math.max(concussion, suppression) : 0;
+      u.uConc.value = alive ? Math.max(concussion, suppression) * (this.opts.motion ?? 1) : 0;
       u.uFlash.value = alive ? this.flash : 0;
       u.uLowHP.value = alive ? Math.max(0, (35 - p.hp) / 35) : 0;
       u.uDeath.value = dead ? Math.min(1, p.deadT * 2) : 0;
@@ -45334,7 +45464,11 @@ void main() {
         aimName: aim?.name || "",
         aimTeam: aim?.team || ""
       });
-      this.hud.drawRadar(p, this.actors);
+      this.radarAcc = (this.radarAcc || 0) + dt;
+      if (this.radarAcc >= 1 / 30) {
+        this.radarAcc %= 1 / 30;
+        this.hud.drawRadar(p, this.actors);
+      }
       const tab = p.keys.has("Tab") && this.playing && !this.paused;
       if (tab !== this.boardShown || tab && this.frame % 20 === 0) {
         this.boardShown = tab;

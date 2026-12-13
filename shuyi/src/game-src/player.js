@@ -93,6 +93,7 @@ export class Player extends Actor {
   }
 
   resetInput() {
+    this.jumpHeld = false; this.jumpBuffer = this.coyote = 0;
     this.keys.clear(); this.pressed.clear();
     Object.assign(this.mouse, {l:false,r:false,lp:false,rp:false,dx:0,dy:0,wheel:0});
     Object.assign(this.touch, {mx:0,mz:0,fire:false,firePressed:false,jump:false,crouch:false});
@@ -106,7 +107,7 @@ export class Player extends Actor {
     return had;
   }
 
-  update(dt) {
+  readLook() {
     const g = this.game;
 
     // 視角：滑鼠＋觸控，開鏡時依放大倍率降低靈敏度
@@ -121,6 +122,13 @@ export class Player extends Actor {
       this.yaw -= dx * k;
       this.pitch = THREE.MathUtils.clamp(this.pitch - dy * k, -1.5, 1.5);
 
+    }
+  }
+
+  update(dt) {
+    const g = this.game;
+    if (!g.frameInput) this.readLook();
+    if (this.alive) {
       this.readMovement(dt);
       if (this.alive) this.readWeapon(dt);
       if (this.consumePressed('KeyF')) g.vm.inspect();
@@ -130,7 +138,7 @@ export class Player extends Actor {
     }
     if (this.consumePressed('KeyB')) g.toggleLoadout();
     this.pressed.clear();
-    this.updateCamera(dt);
+    if (!g.frameInput) this.updateCamera(dt);
   }
 
   readMovement(dt) {
@@ -145,7 +153,11 @@ export class Player extends Actor {
     const s = Math.sin(this.yaw), c = Math.cos(this.yaw);
     const wx = -s * fwd + c * right, wz = -c * fwd - s * right;
     const K = this.keys;
-    const jump = K.has('Space') || this.touch.jump;
+    const heldJump = K.has('Space');
+    if ((heldJump && !this.jumpHeld) || this.touch.jump) this.jumpBuffer = 0.1;
+    this.jumpHeld = heldJump;
+    const jump = heldJump || (this.jumpBuffer || 0) > 0;
+    this.jumpBuffer = Math.max(0, (this.jumpBuffer || 0) - dt);
     const crouch = K.has('ControlLeft') || K.has('ControlRight') || this.touch.crouch;
     this.walk = K.has('ShiftLeft') || K.has('ShiftRight');
     this.move(dt, wx, wz, jump, crouch, this.walk);
@@ -213,14 +225,15 @@ export class Player extends Actor {
     const sp = this.onGround ? this.speed : 0;
     if (sp > 0.5) this.bobT += dt * (6 + sp * 0.9);
     const amt = Math.min(1, sp / 6) * (this.scoped ? 0.2 : 1);
-    const bobY = Math.abs(Math.sin(this.bobT)) * 0.028 * amt;
-    const bobX = Math.cos(this.bobT) * 0.012 * amt;
+    const motion = g.opts.motion ?? 1;
+    const bobY = Math.abs(Math.sin(this.bobT)) * 0.028 * amt * motion;
+    const bobX = Math.cos(this.bobT) * 0.012 * amt * motion;
 
     // 落地下沉：落下越快沉越多
     if (this.landed && this.landSpeed > 3) this.land = Math.min(0.14, this.landSpeed * 0.012);
     this.land *= Math.exp(-dt * 7);
 
-    const shake = g.fx.shake * 0.06;
+    const shake = g.fx.shake * 0.06 * motion;
     const jitter = () => (Math.random() - 0.5) * shake;
     this.eye(cam.position);
     // 身體仍立刻踩上碰撞面，鏡頭以短暫偏移吸收階差，避免每一階都突然跳高。
@@ -230,7 +243,7 @@ export class Player extends Actor {
     cam.position.y -= this.stepOffset;
     const s = Math.sin(this.yaw), c = Math.cos(this.yaw);
     cam.position.x += c * bobX + jitter();
-    cam.position.y += bobY - this.land + jitter();
+    cam.position.y += bobY - this.land * motion + jitter();
     cam.position.z += -s * bobX;
 
     // 側移與滑鏟時鏡頭微傾
@@ -239,7 +252,7 @@ export class Player extends Actor {
     this.camRoll += (rollTarget - this.camRoll) * Math.min(1, dt * 6);
 
     cam.rotation.order = 'YXZ';
-    cam.rotation.set(this.pitch + this.punchP * 0.75 + this.aimPunch, this.yaw + this.punchY * 0.75, this.camRoll);
+    cam.rotation.set(this.pitch + this.punchP * 0.75 + this.aimPunch, this.yaw + this.punchY * 0.75, this.camRoll * motion);
 
     // 視野：狙擊鏡兩段放大，開鏡瞬間切換、關鏡平滑還原
     const w = this.weapon;

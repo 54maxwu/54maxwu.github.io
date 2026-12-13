@@ -1,5 +1,5 @@
 export class FixedStep {
-  constructor(step = .01, limit = 4) { this.step = step; this.limit = limit; this.reset(); }
+  constructor(step = .01, limit = 10) { this.step = step; this.limit = limit; this.reset(); }
   reset() { this.remaining = 0; }
   advance(dt, run) {
     this.remaining += Math.max(0, dt);

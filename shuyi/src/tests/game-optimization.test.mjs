@@ -28,10 +28,10 @@ test('repeated radar draws resize only when dimensions change',()=>{
   const canvas={clientWidth:200,clientHeight:100,
     get width(){return width;},set width(v){width=v;writes++;},
     get height(){return height;},set height(v){height=v;writes++;}};
-  const hud={el:{radar:canvas},radarCtx:{clearRect(){clears++;}}};
+  const hud={el:{radar:canvas},radarWidth:300,radarHeight:150,radarCtx:{clearRect(){clears++;}}};
   HUD.prototype.drawRadar.call(hud,{},[]);HUD.prototype.drawRadar.call(hud,{},[]);
   assert.equal(writes,0);assert.equal(clears,2);
-  canvas.clientWidth=240;HUD.prototype.drawRadar.call(hud,{},[]);
+  hud.radarWidth=360;HUD.prototype.drawRadar.call(hud,{},[]);
   assert.equal(writes,1);assert.equal(width,360);
 });
 
@@ -59,6 +59,24 @@ test('pause freezes debris and structure physics and defers impact damage until 
   assert.deepEqual(calls,[['fx',.02],['map',.02],['landed'],['hits']]);
   calls.length=0;game.playing=false;game.renderFrame(.02);
   assert.deepEqual(calls,[['fx',.02],['map',.02]]);
+});
+
+test('render interpolation is temporary and restores canonical hit-test transforms',()=>{
+  const actor={alive:true,isPlayer:false,pos:new THREE.Vector3(1,0,0),previousPosition:new THREE.Vector3(),
+    previousYaw:3.1,yaw:-3.1,soldier:{root:new THREE.Group()}};
+  let seen;
+  const game=Object.assign(Object.create(Game.prototype),{
+    playing:true,paused:false,actors:[actor],player:{alive:true},realTime:1,
+    fixedStep:{remaining:.005,step:.01},renderer:{camera:new THREE.PerspectiveCamera(),
+      fx:{uniforms:{uCine:{value:0}}},render(){seen={x:actor.soldier.root.position.x,yaw:actor.soldier.root.rotation.y};}},
+    distanceDetails:{update(){}},fx:{update(){}},env:{update(){}},map:{update(){}},
+    updateViewModel(){},updateLanded(){},debrisHits(){},updateRadarLabel(){},updateHUD(){},updateScreenFx(){},
+  });
+  game.renderFrame(.016);
+  assert.equal(seen.x,.5);assert.ok(Math.abs(seen.yaw-Math.PI)<.01);
+  assert.equal(actor.pos.x,1);assert.equal(actor.soldier.root.position.x,1);
+  assert.equal(actor.soldier.root.matrixWorld.elements[12],1);
+  assert.equal(actor.soldier.root.rotation.y,actor.yaw);
 });
 
 test('clearing a match stops replay before disposing owned resources exactly once',()=>{

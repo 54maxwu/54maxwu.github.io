@@ -1,4 +1,5 @@
 import { SFX } from './sfx.js';
+import {soundPriority, voiceVictim} from './audio-policy.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pick = (...names) => names[Math.floor(Math.random() * names.length)];
@@ -19,6 +20,7 @@ export class AudioSystem {
     this.ctx = null; this.ready = false; this.samples = {}; this.active = [];
     this.vol = { master: 0.8, sfx: 0.9, voice: 0.9, ambient: 0 };
     this.listener = { x: 0, y: 0, z: 0 }; this.lowHealth = false; this.nextBeat = 0;
+    this.debrisSounds = new Map();
   }
   init(context) {
     if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {}); return this.ready; }
@@ -62,12 +64,25 @@ export class AudioSystem {
     const sample=this.samples[name]; if(!sample)return;
     if(pos&&!finite3(pos))pos=null;   // play unpositioned rather than throw from PannerNode
     gain*=Math.pow(10,(CAL[name]||0)/20);   // 各段錄音響度不同，先拉到同類一致的基準
-    if(pos && Math.hypot(pos.x-this.listener.x,pos.y-this.listener.y,pos.z-this.listener.z)>250)return;
-    while(this.active.length>=48)this.active.shift().stop();
+    const distance = pos ? Math.hypot(pos.x-this.listener.x,pos.y-this.listener.y,pos.z-this.listener.z) : 0;
+    if(distance>250)return;
+    if (pos && distance > 18 && ['collapse','glass','glass2','impc','impc2','shell'].includes(name)) {
+      const key = `${name}:${Math.floor(pos.x/8)}:${Math.floor(pos.z/8)}`, now = this.ctx.currentTime;
+      if (now - (this.debrisSounds.get(key) ?? -Infinity) < .12) return;
+      if (this.debrisSounds.size >= 128) this.debrisSounds.delete(this.debrisSounds.keys().next().value);
+      this.debrisSounds.set(key, now);
+    }
+    const priority = soundPriority(name, distance, ui || !pos || distance < 3);
+    if (this.active.length >= 48) {
+      const victim = voiceVictim(this.active, priority);
+      if (victim < 0) return;
+      this.active.splice(victim, 1)[0].stop();
+    }
     const c=this.ctx, source=c.createBufferSource(), g=c.createGain(), nodes=[source,g];
     source.buffer=sample.buffer;source.playbackRate.value=rate;g.gain.value=gain;source.connect(g);
     let out=g;
-    if(pos){const pan=c.createPanner();pan.panningModel='HRTF';pan.distanceModel='inverse';pan.refDistance=4;pan.rolloffFactor=1;pan.maxDistance=250;
+    source.soundPriority = priority;
+    if(pos){const pan=c.createPanner();pan.panningModel=distance>35?'equalpower':'HRTF';pan.distanceModel='inverse';pan.refDistance=4;pan.rolloffFactor=1;pan.maxDistance=250;
       pan.setPosition(pos.x,pos.y,pos.z);out.connect(pan);out=pan;nodes.push(pan);}
     out.connect(ui?this.sfx:this.world);
     const at=c.currentTime+0.005+delay,off=Math.min(sample.buffer.duration,sample.offset+offset),len=Math.min(duration??Infinity,sample.buffer.duration-off);

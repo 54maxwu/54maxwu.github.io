@@ -357,8 +357,9 @@ export class ViewModel {
     const kz = this.kickZ.step(dt), kr = this.kickR.step(dt);
 
     // 視角慣性：轉頭時槍稍微落後
-    const tx = THREE.MathUtils.clamp(-st.lookDX * 0.00055, -0.05, 0.05);
-    const ty = THREE.MathUtils.clamp(st.lookDY * 0.00055, -0.04, 0.04);
+    const motion = st.motion ?? 1;
+    const tx = THREE.MathUtils.clamp(-st.lookDX * 0.00055, -0.05, 0.05) * motion;
+    const ty = THREE.MathUtils.clamp(st.lookDY * 0.00055, -0.04, 0.04) * motion;
     const follow = Math.min(1, dt * 9);
     this.sway.x += (tx - this.sway.x) * follow;
     this.sway.y += (ty - this.sway.y) * follow;
@@ -367,9 +368,9 @@ export class ViewModel {
     const walking = st.onGround && st.speed > 0.5;
     this.bobAmt += ((walking ? Math.min(1, st.speed / 6) : 0) - this.bobAmt) * Math.min(1, dt * 6);
     this.bobPhase += dt * (5 + st.speed * 1.2) * (walking ? 1 : 0.3);
-    const bobX = Math.sin(this.bobPhase) * 0.011 * this.bobAmt;
-    const bobY = -Math.abs(Math.cos(this.bobPhase)) * 0.009 * this.bobAmt;
-    const breath = Math.sin(this.t * 1.6) * 0.0018;
+    const bobX = Math.sin(this.bobPhase) * 0.011 * this.bobAmt * motion;
+    const bobY = -Math.abs(Math.cos(this.bobPhase)) * 0.009 * this.bobAmt * motion;
+    const breath = Math.sin(this.t * 1.6) * 0.0018 * motion;
 
     // 舉槍
     this.draw = Math.min(1, this.draw + dt / this.drawDur);
