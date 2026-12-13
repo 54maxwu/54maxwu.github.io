@@ -8,6 +8,7 @@
 // Not survey data: floor heights, window counts and interior details are estimated from photos.
 // Frame: x = east, y = up, OSM north n maps to z = -n.
 import * as THREE from 'three';
+import {IncrementalSupport} from './incremental-support.js';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import {spatialBatches,SpatialVisibility} from './spatial-batches.js';
 import {CampusNav} from './campus-physics.js';
@@ -117,7 +118,7 @@ class Builder{
     return this.world.add({x:(x0+x1)/2,y:(y0+y1)/2,z:-(n0+n1)/2,sx:x1-x0,sy:y1-y0,sz:n1-n0,...base,...o});
   }
   info(p){const b=p.box;return{x:(b.x0+b.x1)/2,y:(b.y0+b.y1)/2,z:-(b.n0+b.n1)/2,sx:b.x1-b.x0,sy:b.y1-b.y0,sz:b.n1-b.n0,kind:p.kind,c:p.c}}
-  destroyPart(p,dir){if(p.dead)return null;this.world.structuralRevision=(this.world.structuralRevision||0)+1;if(p.kind==='tree')this.fellTree(p,dir);p.dead=true;this.wrecked.push(this.info(p));if(p.c){p.c.solid=false;p.c.bullet='pass';p.c.sight=false}for(const o of p.objects||[])o.visible=false;
+  destroyPart(p,dir){if(p.dead)return null;this.world.structuralRevision=(this.world.structuralRevision||0)+1;if(p.kind==='tree')this.fellTree(p,dir);p.dead=true;this.supportGraph?.invalidate(p);this.wrecked.push({...this.info(p),att:this.collapseAtt});if(p.c){p.c.solid=false;p.c.bullet='pass';p.c.sight=false}for(const o of p.objects||[])o.visible=false;
     for(const r of p.ranges){const a=this.meshByKey[r.k].geometry.attributes.position,A=a.array,s=r.start*3;for(let i=3;i<r.count*3;i++)A[s+i]=A[s+i%3];a.addUpdateRange(s,r.count*3);a.needsUpdate=true}
     for(const q of p.links||[])if(!q.dead)this.destroyPart(q,dir);   // 牆的另一層（磚面＋粉刷面）一起破
     return this.info(p)}
@@ -149,7 +150,7 @@ class Builder{
   resetParts(){this.world.structuralRevision=(this.world.structuralRevision||0)+1;this.resetMotion();
     for(const t of this.falling){this.scene.remove(t.g);this.scene.remove(t.stump);t.g.traverse(o=>{if(o.geometry)o.geometry.dispose()});t.stump.geometry.dispose();if(t.col)this.world.remove(t.col)}
     this.falling=[];const touched=new Set();for(const p of this.parts){if(!p.dead){p.hp=p.max;continue}p.dead=false;p.hp=p.max;for(const o of p.objects||[])o.visible=true;if(p.c){p.c.solid=true;p.c.bullet=p.cb;p.c.sight=p.cs}
-    for(const r of p.ranges){const a=this.meshByKey[r.k].geometry.attributes.position,s=r.start*3;a.array.set(this.origPos[r.k].subarray(s,s+r.count*3),s);a.addUpdateRange(s,r.count*3);touched.add(a)}}for(const a of touched)a.needsUpdate=true}
+    for(const r of p.ranges){const a=this.meshByKey[r.k].geometry.attributes.position,s=r.start*3;a.array.set(this.origPos[r.k].subarray(s,s+r.count*3),s);a.addUpdateRange(s,r.count*3);touched.add(a)}}for(const a of touched)a.needsUpdate=true;this.wrecked=[];this.supportGraph?.reset()}
   // ---------- 結構支撐：失去支撐的部件整塊塌落 ----------
   // 支撐規則：底下有東西撐著（地面、樓板、或本身有支撐的部件）＝「落地」；
   // 否則只要側邊緊貼一個「落地」的部件也算有支撐（像窗楣、跨過小缺口的牆）；兩側都斷了才會掉。
@@ -169,14 +170,18 @@ class Builder{
       for(const c of W.query(b.x0-0.05,-b.n1-0.05,b.x1+0.05,-b.n0+0.05)){if(!ok(c)||!c.part||c.part===p)continue;if(Math.min(c.top,b.y1)-Math.max(c.bottom,b.y0)<0.25)continue;L.push(c.part)}
       lat.set(p,L)}
     // Remember real supports so a neighbouring floating island is not treated as ground.
-    for(const p of set){const b=below.get(p);p.supportRoot=b===true;p.supportDeps=[...(Array.isArray(b)?b:[]),...(lat.get(p)||[])];}
+    for(const p of set){const b=below.get(p);p.supportRoot=b===true;p.supportBelow=Array.isArray(b)?b:[];p.supportLateral=lat.get(p)||[];p.supportDeps=[...p.supportBelow,...p.supportLateral];}
     const anchored=start=>{
       const revision=W.structuralRevision||0;if(start.anchorRevision===revision)return start.anchored;
-      const seen=new Set(),stack=[start];let found=false;
-      while(stack.length){const q=stack.pop();if(!q||q.dead||seen.has(q))continue;seen.add(q);
-        if(q.box.y0<=.05||q.supportRoot||q.anchorRevision===revision&&q.anchored){found=true;break;}
-        for(const dep of q.supportDeps||[])if(!dep.dead)stack.push(dep);
+      const seen=new Set(),parents=new Map(),stack=[[start,null]];let found=false;
+      while(stack.length){const [q,parent]=stack.pop();if(!q||q.dead||seen.has(q))continue;seen.add(q);parents.set(q,parent);
+        if(q.box.y0<=.05||q.supportRoot||q.anchorRevision===revision&&q.anchored){found=true;
+          // Cache only the proven route to an anchor, never disconnected branches visited along the way.
+          for(let p=q;p;p=parents.get(p)){p.anchorRevision=revision;p.anchored=true;}break;}
+        if(q.anchorRevision===revision&&!q.anchored)continue;
+        for(const dep of q.supportDeps||[])if(!dep.dead)stack.push([dep,q]);
       }
+      if(!found)for(const p of seen){p.anchorRevision=revision;p.anchored=false;}
       start.anchorRevision=revision;start.anchored=found;return found;
     };
     const g=q=>set.has(q)?G.get(q):anchored(q),sp=q=>set.has(q)?S.get(q):anchored(q);
@@ -189,7 +194,17 @@ class Builder{
   prepare(){if(this.prepared)return;this.prepared=true;
     const all=new Set(this.parts.filter(p=>!p.dead&&p.kind!=='tree'&&p.c&&!p.movable)),S=this.supportCalc(all);let n=0;for(const p of all)if(!S.get(p)){p.free=true;n++}
     for(const q of this.glass)if(q.c&&!this.glassHeld(q.c))q.free=true;
+    const parts=[...all],included=new Set(parts);
+    for(let i=0;i<parts.length;i++)for(const dep of parts[i].supportDeps||[])if(!included.has(dep)){included.add(dep);parts.push(dep);}
+    this.supportGraph=new IncrementalSupport(parts.map(p=>({part:p,root:p.supportRoot||p.box.y0<=.05,
+      below:p.supportBelow||[],lateral:p.supportLateral||[],eligible:all.has(p)&&!p.free})));
+    // CSR owns the compact relations now; do not retain duplicate temporary edge arrays.
+    for(const p of parts){p.supportBelow=undefined;p.supportLateral=undefined;}
     console.log('support prepared',{parts:all.size,free:n})}
+  requestCollapse(wrecked,att){this.prepare();for(const w of wrecked){const p=w.c?.part;if(p?.dead)this.supportGraph.invalidate(p,att);}}
+  advanceCollapse(budget=1){this.supportGraph?.advance(budget,(p,att)=>{
+    if(p.dead)return;this.collapseAtt=att;try{this.startFalls([p],att);}finally{this.collapseAtt=undefined;}
+  });}
   collapse(wrecked,att){this.prepare();
     const R=wrecked.map(w=>({x0:w.x-w.sx/2-2.5,x1:w.x+w.sx/2+2.5,z0:w.z-w.sz/2-2.5,z1:w.z+w.sz/2+2.5,y0:w.y-w.sy/2-0.1,y1:w.y+w.sy/2+4}));
     const set=new Set();
@@ -241,7 +256,7 @@ class Builder{
   setCol(c,x,y,z,hx,hy,hz,yaw){const o=[c.minX,c.minZ,c.maxX,c.maxZ];c.x=x;c.y=y;c.z=z;c.hx=hx;c.hy=hy;c.hz=hz;c.yaw=yaw;c.c=Math.cos(yaw);c.s=Math.sin(yaw);c.top=y+hy;c.bottom=y-hy;
     const ex=Math.abs(c.c)*hx+Math.abs(c.s)*hz,ez=Math.abs(c.s)*hx+Math.abs(c.c)*hz;c.minX=x-ex;c.maxX=x+ex;c.minZ=z-ez;c.maxZ=z+ez;this.regrid(c,o)}
   // 依目前位移／旋轉／翻倒角度改寫頂點，並更新碰撞體與 box
-  applyMotion(p){const m=p.mv,M=this._m||(this._m=new THREE.Matrix4()),T=this._t||(this._t=new THREE.Matrix4()),N=this._n||(this._n=new THREE.Matrix3()),v=this._v||(this._v=new THREE.Vector3());
+  applyMotion(p){this.supportGraph?.invalidate(p);const m=p.mv,M=this._m||(this._m=new THREE.Matrix4()),T=this._t||(this._t=new THREE.Matrix4()),N=this._n||(this._n=new THREE.Matrix3()),v=this._v||(this._v=new THREE.Vector3());
     const E=m.tipAx==='z'?[m.tipS*m.hx,0,0]:[0,0,m.tipS*m.hz],ang=m.tipAx==='z'?-m.tipS*m.tip:m.tipS*m.tip;
     M.makeTranslation(m.px+m.ox,m.py+m.oy,m.pz+m.oz).multiply(T.makeRotationY(m.yaw));
     if(m.tipAx){M.multiply(T.makeTranslation(E[0],E[1],E[2])).multiply(m.tipAx==='z'?T.makeRotationZ(ang):T.makeRotationX(ang)).multiply(T.makeTranslation(-E[0],-E[1],-E[2]))}
@@ -682,7 +697,7 @@ export async function buildRealCampus(scene,world,renderer,progress,{quality='me
   await tick('建立實景校園：合併網格');
   const vis=B.finish(scene,shadows);
   return {...vis,rooms,builder:B,glass:B.glassApi,destruct:{takeWrecked:()=>{const w=B.wrecked;B.wrecked=[];return w},takeLanded:()=>{const w=B.landed;B.landed=[];return w},update:dt=>{B.updateFalling(dt);B.updateBlocks(dt);B.updateMotion(dt)},
-    prepare:()=>B.prepare(),collapse:(w,att)=>B.collapse(w,att),looseGlass:w=>B.looseGlass(w),push:(p,r,k)=>B.push(p,r,k),damage:(c,d,dir)=>B.damage(c,d,dir),blast:(p,r,w)=>B.blast(p,r,w),reset:()=>B.resetParts(),count:B.parts.length}};
+    prepare:()=>B.prepare(),collapse:(w,att)=>B.collapse(w,att),requestCollapse:(w,att)=>B.requestCollapse(w,att),advanceCollapse:budget=>B.advanceCollapse(budget),hasPendingCollapse:()=>!!B.supportGraph?.pending,cancelCollapse:()=>B.supportGraph?.cancel(),looseGlass:w=>B.looseGlass(w),push:(p,r,k)=>B.push(p,r,k),damage:(c,d,dir)=>B.damage(c,d,dir),blast:(p,r,w)=>B.blast(p,r,w),reset:()=>B.resetParts(),count:B.parts.length}};
 }
 
 // Landmarks at their real positions (game coords: x, y, z=-n).

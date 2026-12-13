@@ -30,3 +30,25 @@ test('neighbouring slabs cannot keep a disconnected island floating',()=>{
   pillar.dead=true;pillar.c.solid=false;world.structuralRevision=1;
   assert.equal(builder.supportCalc(new Set([left])).get(left),false);
 });
+
+test('builder queues incremental collapse, preserves attribution and resets unfinished work',()=>{
+  const world=new CampusWorld(),builder=Object.assign(Object.create(Builder.prototype),{
+    world,parts:[],glass:[],blocks:[],falling:[],movable:[],movers:new Set(),wrecked:[],meshByKey:{},scene:new THREE.Scene(),
+  });
+  const add=(x0,x1,y0,y1)=>{
+    const c=world.add({x:(x0+x1)/2,y:(y0+y1)/2,z:-1,sx:x1-x0,sy:y1-y0,sz:2});
+    const p={box:{x0,x1,y0,y1,n0:0,n1:2},c,kind:'concrete',ranges:[],hp:1,max:1,cb:'block',cs:true};
+    c.part=p;builder.parts.push(p);return p;
+  };
+  const pillar=add(0,1,0,3),left=add(0,2,3,3.3),right=add(2,4,3,3.3),other=add(20,21,0,3);
+  world.build();builder.prepare();const fallen=[],att={id:7};
+  builder.startFalls=(list,cause)=>{for(const p of list){fallen.push([p,cause]);builder.destroyPart(p);}};
+  builder.destroyPart(pillar);builder.requestCollapse(builder.wrecked,att);
+  assert.equal(left.dead,undefined);assert.equal(fallen.length,0);
+  for(let i=0;builder.supportGraph.pending;i++){builder.advanceCollapse(0);assert.ok(i<1000);}
+  assert.deepEqual(new Set(fallen.map(x=>x[0])),new Set([left,right]));
+  assert.ok(fallen.every(x=>x[1]===att));assert.equal(other.dead,undefined);
+  builder.resetParts();assert.equal(builder.supportGraph.pending,false);assert.ok(builder.parts.every(p=>!p.dead));
+  builder.destroyPart(pillar);builder.requestCollapse(builder.wrecked,att);builder.advanceCollapse(0);
+  builder.resetParts();builder.advanceCollapse(10);assert.ok(builder.parts.every(p=>!p.dead));
+});

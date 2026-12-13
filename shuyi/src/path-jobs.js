@@ -10,7 +10,7 @@ export function* searchPath(nav, ax, az, bx, bz, ay=0, by=0) {
     if(++expanded%32===0)yield;
     const item=pop(),n=nav.nodes[item.id];if(item.g!==cost.get(n.id))continue;
     if(!nav.nodeSupported(n))continue;
-    if(n.id===b.id){const result=[];for(let id=b.id;id!==undefined;id=parent.get(id)){const p=nav.nodes[id];result.push([p.x,p.z,p.y]);}return result.reverse();}
+    if(n.id===b.id){const result=[];for(let id=b.id;id!==undefined;id=parent.get(id)){const p=nav.nodes[id];if(!nav.nodeSupported(p))return null;result.push([p.x,p.z,p.y]);}return result.reverse();}
     for(const id of n.edges){const q=nav.nodes[id];if(!nav.nodeSupported(q))continue;const g=item.g+Math.hypot(q.x-n.x,q.z-n.z)+Math.abs(q.y-n.y)*.8;
       if(g<(cost.get(id)??Infinity)){cost.set(id,g);parent.set(id,n.id);push(id,g);}}
   }
@@ -18,7 +18,7 @@ export function* searchPath(nav, ax, az, bx, bz, ay=0, by=0) {
 }
 
 export class PathJobs {
-  constructor(nav){this.nav=nav;this.requests=new Map();this.active=null;}
+  constructor(nav){this.nav=nav;this.requests=new Map();this.active=null;this.stats={slices:0,restarts:0,completed:0};}
   request(owner,args,done){this.requests.set(owner,{owner,args,done,revision:-1});}
   clear(){this.requests.clear();this.active=null;}
   update(budget=2){const end=performance.now()+budget;
@@ -27,9 +27,21 @@ export class PathJobs {
       if(!this.active)this.active=this.requests.values().next().value;
       const job=this.active;if(!job)return;
       const revision=this.nav.world.structuralRevision||0;
-      if(job.revision!==revision){job.revision=revision;job.search=searchPath(this.nav,...job.args);}
+      // Search checks current support as it expands and validates the complete result.
+      // Unrelated destruction must not repeatedly throw away all progress.
+      if(!job.search){job.revision=revision;job.search=searchPath(this.nav,...job.args);}
       const result=job.search.next();
-      if(result.done){this.requests.delete(job.owner);this.active=null;job.done(result.value);}
+      this.stats.slices++;
+      if(result.done){
+        if(!result.value&&job.revision!==revision){job.revision=revision;job.search=searchPath(this.nav,...job.args);this.stats.restarts++;}
+        else{this.requests.delete(job.owner);this.active=null;this.stats.completed++;job.done(result.value);}
+      }
+      // Keep four slices together for heap/cache locality; still check the time budget every 32 expansions.
+      // A 128-expansion quantum bounds how long a large search can monopolize the queue.
+      job.turnSlices=(job.turnSlices||0)+1;
+      if(this.requests.get(job.owner)===job&&job.turnSlices>=4){
+        this.requests.delete(job.owner);this.requests.set(job.owner,job);job.turnSlices=0;this.active=null;
+      }
     }while(performance.now()<end);
   }
 }

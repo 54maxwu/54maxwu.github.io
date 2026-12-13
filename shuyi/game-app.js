@@ -33211,6 +33211,54 @@ void main() {
     }
   };
 
+  // game-src/gpu-timing.js
+  var GpuTimer = class {
+    constructor(gl, enabled = false) {
+      this.gl = gl;
+      this.ext = enabled ? gl.getExtension("EXT_disjoint_timer_query_webgl2") : null;
+      this.supported = !!this.ext;
+      this.pending = [];
+      this.active = null;
+      this.lastMs = null;
+    }
+    begin() {
+      this.lastMs = null;
+      if (!this.supported || this.gl.isContextLost()) return;
+      const gl = this.gl, ext = this.ext;
+      if (gl.getParameter(ext.GPU_DISJOINT_EXT)) {
+        this.dispose();
+        return;
+      }
+      while (this.pending.length && gl.getQueryParameter(this.pending[0], gl.QUERY_RESULT_AVAILABLE)) {
+        const q2 = this.pending.shift(), ns = gl.getQueryParameter(q2, gl.QUERY_RESULT);
+        gl.deleteQuery(q2);
+        if (Number.isFinite(ns) && ns >= 0) this.lastMs = ns / 1e6;
+      }
+      if (this.active || this.pending.length >= 4) return;
+      const q = gl.createQuery();
+      if (q) {
+        gl.beginQuery(ext.TIME_ELAPSED_EXT, q);
+        this.active = q;
+      }
+    }
+    end() {
+      if (!this.active) return;
+      this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+      this.pending.push(this.active);
+      this.active = null;
+    }
+    dispose() {
+      if (this.active) {
+        this.gl.endQuery(this.ext.TIME_ELAPSED_EXT);
+        this.gl.deleteQuery(this.active);
+      }
+      for (const q of this.pending) this.gl.deleteQuery(q);
+      this.pending = [];
+      this.active = null;
+      this.lastMs = null;
+    }
+  };
+
   // game-src/render.js
   var QUALITY = {
     low: { dpr: 1, msaa: 0 },
@@ -33310,6 +33358,12 @@ void main() {
       this.quality = quality;
       this.cfg = QUALITY[quality] || QUALITY.high;
       const r = this.renderer = new WebGLRenderer({ canvas: canvas2, antialias: false, stencil: false, powerPreference: "high-performance" });
+      const diagnostic = new URLSearchParams(globalThis.location?.search || "").has("perf");
+      this.gpuTimer = new GpuTimer(r.getContext(), diagnostic);
+      canvas2.addEventListener("webglcontextlost", () => this.gpuTimer.dispose());
+      canvas2.addEventListener("webglcontextrestored", () => {
+        this.gpuTimer = new GpuTimer(r.getContext(), diagnostic);
+      });
       this.baseDpr = Math.min(window.devicePixelRatio || 1, this.cfg.dpr);
       this.resolutionScale = 1;
       r.setPixelRatio(this.baseDpr);
@@ -33394,24 +33448,30 @@ void main() {
     render(scene = this.scene, camera = this.camera) {
       const r = this.renderer;
       const autoClear = r.autoClear;
-      const visibility = scene.userData.spatialVisibility;
-      if (visibility) {
-        const u = scene.userData;
-        if (!u.shadowLight && (u.shadowLightSearch = (u.shadowLightSearch || 0) + 1) % 120 === 1) scene.traverse((o) => {
-          if (!u.shadowLight && o.isDirectionalLight && o.castShadow) u.shadowLight = o;
-        });
-        visibility.update(camera, r.shadowMap.enabled, scene.userData.shadowLight);
+      this.gpuTimer.begin();
+      try {
+        const visibility = scene.userData.spatialVisibility;
+        if (visibility) {
+          const u = scene.userData;
+          if (!u.shadowLight && (u.shadowLightSearch = (u.shadowLightSearch || 0) + 1) % 120 === 1) scene.traverse((o) => {
+            if (!u.shadowLight && o.isDirectionalLight && o.castShadow) u.shadowLight = o;
+          });
+          visibility.update(camera, r.shadowMap.enabled, scene.userData.shadowLight);
+        }
+        r.setRenderTarget(this.target);
+        r.autoClear = true;
+        r.render(scene, camera);
+        this.lastWorldStats = { calls: r.info.render.calls, triangles: r.info.render.triangles };
+        r.autoClear = false;
+        r.clearDepth();
+        r.render(this.vmScene, this.vmCamera);
+        r.setRenderTarget(null);
+        r.render(this.screenScene, this.screenCam);
+      } finally {
+        r.autoClear = autoClear;
+        this.gpuTimer.end();
       }
-      r.setRenderTarget(this.target);
-      r.autoClear = true;
-      r.render(scene, camera);
-      this.lastWorldStats = { calls: r.info.render.calls, triangles: r.info.render.triangles };
-      r.autoClear = false;
-      r.clearDepth();
-      r.render(this.vmScene, this.vmCamera);
-      r.setRenderTarget(null);
-      r.render(this.screenScene, this.screenCam);
-      r.autoClear = autoClear;
+      this.lastWorldStats.gpuMs = this.gpuTimer.lastMs;
     }
   };
 
@@ -34638,7 +34698,7 @@ void main() {
     }
     report() {
       const out = { samples: this.samples.length, over33ms: this.samples.filter((s) => s.frameMs > 33.34).length, over50ms: this.samples.filter((s) => s.frameMs > 50).length };
-      for (const key of ["frameMs", "simulationMs", "renderMs", "effectsMs", "mapMs", "hudMs", "submitMs", "calls", "triangles"]) {
+      for (const key of ["frameMs", "simulationMs", "renderMs", "effectsMs", "mapMs", "hudMs", "submitMs", "gpuMs", "calls", "triangles"]) {
         const a = this.samples.map((s) => s[key]).filter(Number.isFinite).sort((a2, b) => a2 - b);
         out[key] = a.length ? { median: a[Math.floor((a.length - 1) * 0.5)], p95: a[Math.floor((a.length - 1) * 0.95)], p99: a[Math.floor((a.length - 1) * 0.99)], max: a.at(-1) } : null;
       }
@@ -35534,6 +35594,7 @@ void main() {
         const result = [];
         for (let id = b.id; id !== void 0; id = parent.get(id)) {
           const p = nav.nodes[id];
+          if (!nav.nodeSupported(p)) return null;
           result.push([p.x, p.z, p.y]);
         }
         return result.reverse();
@@ -35556,6 +35617,7 @@ void main() {
       this.nav = nav;
       this.requests = /* @__PURE__ */ new Map();
       this.active = null;
+      this.stats = { slices: 0, restarts: 0, completed: 0 };
     }
     request(owner, args, done) {
       this.requests.set(owner, { owner, args, done, revision: -1 });
@@ -35572,15 +35634,30 @@ void main() {
         const job = this.active;
         if (!job) return;
         const revision = this.nav.world.structuralRevision || 0;
-        if (job.revision !== revision) {
+        if (!job.search) {
           job.revision = revision;
           job.search = searchPath(this.nav, ...job.args);
         }
         const result = job.search.next();
+        this.stats.slices++;
         if (result.done) {
+          if (!result.value && job.revision !== revision) {
+            job.revision = revision;
+            job.search = searchPath(this.nav, ...job.args);
+            this.stats.restarts++;
+          } else {
+            this.requests.delete(job.owner);
+            this.active = null;
+            this.stats.completed++;
+            job.done(result.value);
+          }
+        }
+        job.turnSlices = (job.turnSlices || 0) + 1;
+        if (this.requests.get(job.owner) === job && job.turnSlices >= 4) {
           this.requests.delete(job.owner);
+          this.requests.set(job.owner, job);
+          job.turnSlices = 0;
           this.active = null;
-          job.done(result.value);
         }
       } while (performance.now() < end);
     }
@@ -35861,6 +35938,256 @@ void main() {
       return s;
     });
   }
+
+  // incremental-support.js
+  var IncrementalSupport = class {
+    constructor(entries, quantum = 128) {
+      this.quantum = quantum;
+      this.parts = entries.map((e) => e.part);
+      this.ids = new Map(this.parts.map((p, i) => [p, i]));
+      this.roots = Uint8Array.from(entries, (e) => !!e.root);
+      this.eligible = Uint8Array.from(entries, (e) => !!e.eligible);
+      const deps = [];
+      this.offsets = new Uint32Array(entries.length * 2 + 1);
+      entries.forEach((e, i) => {
+        this.offsets[i * 2] = deps.length;
+        for (const p of e.below || []) {
+          const id = this.ids.get(p);
+          if (id !== void 0) deps.push(id * 2 + 1);
+        }
+        this.offsets[i * 2 + 1] = deps.length;
+        deps.push(i * 2);
+        for (const p of e.lateral || []) {
+          const id = this.ids.get(p);
+          if (id !== void 0) deps.push(id * 2);
+        }
+      });
+      this.offsets[entries.length * 2] = deps.length;
+      this.edges = Uint32Array.from(deps);
+      const size = entries.length * 2;
+      this.reverseOffsets = new Uint32Array(size + 1);
+      for (const dep of deps) this.reverseOffsets[dep + 1]++;
+      for (let i = 1; i <= size; i++) this.reverseOffsets[i] += this.reverseOffsets[i - 1];
+      const cursor = this.reverseOffsets.slice();
+      this.reverseEdges = new Uint32Array(deps.length);
+      for (let s = 0; s < size; s++) for (let j = this.offsets[s]; j < this.offsets[s + 1]; j++) this.reverseEdges[cursor[this.edges[j]]++] = s;
+      this.supported = new Uint8Array(size);
+      this.dirty = new Uint8Array(size);
+      this.disabled = new Uint8Array(entries.length);
+      this.parent = new Int32Array(size);
+      this.firstChild = new Int32Array(size);
+      this.nextSibling = new Int32Array(size);
+      this.previousSibling = new Int32Array(size);
+      this.causeOf = new Int32Array(size);
+      this.reset();
+    }
+    live(s) {
+      return !this.disabled[s >> 1] && !this.parts[s >> 1].dead;
+    }
+    detach(s) {
+      const p = this.parent[s];
+      if (p < 0) return;
+      const previous = this.previousSibling[s], next = this.nextSibling[s];
+      if (previous >= 0) this.nextSibling[previous] = next;
+      else this.firstChild[p] = next;
+      if (next >= 0) this.previousSibling[next] = previous;
+      this.parent[s] = this.previousSibling[s] = this.nextSibling[s] = -1;
+    }
+    mark(s, p) {
+      this.detach(s);
+      this.supported[s] = 1;
+      if (p >= 0) {
+        this.parent[s] = p;
+        const next = this.firstChild[p];
+        this.nextSibling[s] = next;
+        if (next >= 0) this.previousSibling[next] = s;
+        this.firstChild[p] = s;
+      }
+    }
+    reset() {
+      this.enabled = true;
+      this.task = null;
+      this.causes = /* @__PURE__ */ new Map();
+      this.invalid = [];
+      this.invalidCauses = [];
+      this.invalidHead = 0;
+      this.seeds = [];
+      this.seedHead = 0;
+      this.propagate = [];
+      this.propagateHead = 0;
+      this.changed = [];
+      this.supported.fill(0);
+      this.dirty.fill(0);
+      this.disabled.fill(0);
+      this.causeOf.fill(-1);
+      for (const a of [this.parent, this.firstChild, this.nextSibling, this.previousSibling]) a.fill(-1);
+      const queue = [];
+      for (let p = 0; p < this.parts.length; p++) if (this.roots[p] && this.live(p * 2)) {
+        this.mark(p * 2, -1);
+        queue.push(p * 2);
+      }
+      for (let h = 0; h < queue.length; h++) {
+        const source = queue[h];
+        for (let j = this.reverseOffsets[source]; j < this.reverseOffsets[source + 1]; j++) {
+          const s = this.reverseEdges[j];
+          if (!this.supported[s] && this.live(s)) {
+            this.mark(s, source);
+            queue.push(s);
+          }
+        }
+      }
+      this.stats = { invalidated: 0, units: 0, slices: 0, falls: 0, maxSliceMs: 0 };
+    }
+    invalidate(part, att) {
+      if (!this.enabled) return;
+      const p = this.ids.get(part);
+      if (p === void 0) return;
+      if (att !== void 0) this.causes.set(p, att);
+      if (this.disabled[p]) return;
+      this.disabled[p] = 1;
+      if (!this.supported[p * 2] && !this.supported[p * 2 + 1] && this.firstChild[p * 2] < 0 && this.firstChild[p * 2 + 1] < 0) return;
+      this.invalid.push(p * 2, p * 2 + 1);
+      this.invalidCauses.push(p, p);
+    }
+    get pending() {
+      return !!this.task || this.invalidHead < this.invalid.length;
+    }
+    cancel() {
+      this.enabled = false;
+      this.task = null;
+      this.causes.clear();
+      this.invalid = [];
+      this.invalidCauses = [];
+      this.invalidHead = 0;
+      this.seeds = [];
+      this.seedHead = 0;
+      this.propagate = [];
+      this.propagateHead = 0;
+      this.changed = [];
+      this.dirty.fill(0);
+    }
+    get storageBytes() {
+      return Object.values(this).reduce((n, a) => n + (ArrayBuffer.isView(a) ? a.byteLength : 0), 0);
+    }
+    *work() {
+      let units = 0;
+      restart: while (true) {
+        while (this.invalidHead < this.invalid.length) {
+          const at2 = this.invalidHead++, s = this.invalid[at2], cause = this.invalidCauses[at2];
+          if (!this.supported[s] && this.dirty[s]) continue;
+          this.detach(s);
+          this.supported[s] = 0;
+          this.causeOf[s] = cause;
+          if (!this.dirty[s]) {
+            this.dirty[s] = 1;
+            this.changed.push(s);
+          }
+          this.seeds.push(s);
+          this.stats.invalidated++;
+          for (let child = this.firstChild[s]; child >= 0; child = this.nextSibling[child]) {
+            this.invalid.push(child);
+            this.invalidCauses.push(cause);
+            this.stats.units++;
+            if (++units % this.quantum === 0) yield;
+          }
+          this.stats.units++;
+          if (++units % this.quantum === 0) yield;
+        }
+        this.invalid = [];
+        this.invalidCauses = [];
+        this.invalidHead = 0;
+        while (this.seedHead < this.seeds.length) {
+          const s = this.seeds[this.seedHead++];
+          if (!this.supported[s] && this.live(s)) {
+            if (!(s & 1) && this.roots[s >> 1]) {
+              this.mark(s, -1);
+              this.propagate.push(s);
+            } else for (let j = this.offsets[s]; j < this.offsets[s + 1]; j++) {
+              const dep = this.edges[j];
+              if (this.supported[dep] && this.live(dep)) {
+                this.mark(s, dep);
+                this.propagate.push(s);
+                break;
+              }
+              this.stats.units++;
+              if (++units % this.quantum === 0) {
+                yield;
+                if (this.invalid.length) {
+                  this.seeds.push(s);
+                  continue restart;
+                }
+              }
+            }
+          }
+          this.stats.units++;
+          if (++units % this.quantum === 0) {
+            yield;
+            if (this.invalid.length) continue restart;
+          }
+        }
+        this.seeds = [];
+        this.seedHead = 0;
+        while (this.propagateHead < this.propagate.length) {
+          const source = this.propagate[this.propagateHead++];
+          if (!this.supported[source] || !this.live(source)) continue;
+          for (let j = this.reverseOffsets[source]; j < this.reverseOffsets[source + 1]; j++) {
+            const s = this.reverseEdges[j];
+            if (this.dirty[s] && !this.supported[s] && this.live(s)) {
+              this.mark(s, source);
+              this.propagate.push(s);
+            }
+            this.stats.units++;
+            if (++units % this.quantum === 0) {
+              yield;
+              if (this.invalid.length) {
+                this.propagate.push(source);
+                continue restart;
+              }
+            }
+          }
+        }
+        this.propagate = [];
+        this.propagateHead = 0;
+        for (const s of this.changed) {
+          if (s & 1 && !this.supported[s] && this.live(s) && this.eligible[s >> 1]) {
+            this.stats.falls++;
+            yield { part: this.parts[s >> 1], att: this.causes.get(this.causeOf[s]) ?? null };
+            if (this.invalid.length) continue restart;
+          }
+          this.stats.units++;
+          if (++units % this.quantum === 0) {
+            yield;
+            if (this.invalid.length) continue restart;
+          }
+        }
+        while (this.changed.length) {
+          this.dirty[this.changed.pop()] = 0;
+          if (++units % this.quantum === 0) {
+            yield;
+            if (this.invalid.length) continue restart;
+          }
+        }
+        if (this.invalid.length) continue;
+        return;
+      }
+    }
+    advance(budget = 1, onFall = () => {
+    }, clock = () => performance.now()) {
+      if (!this.pending) return;
+      const start = clock(), end = start + Math.max(0, budget);
+      this.task ?? (this.task = this.work());
+      do {
+        const result = this.task.next();
+        if (result.done) {
+          this.task = null;
+          break;
+        }
+        if (result.value) onFall(result.value.part, result.value.att);
+      } while (clock() < end);
+      this.stats.slices++;
+      this.stats.maxSliceMs = Math.max(this.stats.maxSliceMs, clock() - start);
+    }
+  };
 
   // node_modules/three/examples/jsm/utils/BufferGeometryUtils.js
   function mergeGeometries(geometries, useGroups = false) {
@@ -36907,7 +37234,8 @@ void main() {
       this.world.structuralRevision = (this.world.structuralRevision || 0) + 1;
       if (p.kind === "tree") this.fellTree(p, dir);
       p.dead = true;
-      this.wrecked.push(this.info(p));
+      this.supportGraph?.invalidate(p);
+      this.wrecked.push({ ...this.info(p), att: this.collapseAtt });
       if (p.c) {
         p.c.solid = false;
         p.c.bullet = "pass";
@@ -37034,6 +37362,8 @@ void main() {
         }
       }
       for (const a of touched) a.needsUpdate = true;
+      this.wrecked = [];
+      this.supportGraph?.reset();
     }
     // ---------- 結構支撐：失去支撐的部件整塊塌落 ----------
     // 支撐規則：底下有東西撐著（地面、樓板、或本身有支撐的部件）＝「落地」；
@@ -37079,22 +37409,34 @@ void main() {
       for (const p of set) {
         const b = below.get(p);
         p.supportRoot = b === true;
-        p.supportDeps = [...Array.isArray(b) ? b : [], ...lat.get(p) || []];
+        p.supportBelow = Array.isArray(b) ? b : [];
+        p.supportLateral = lat.get(p) || [];
+        p.supportDeps = [...p.supportBelow, ...p.supportLateral];
       }
       const anchored = (start) => {
         const revision = W.structuralRevision || 0;
         if (start.anchorRevision === revision) return start.anchored;
-        const seen = /* @__PURE__ */ new Set(), stack = [start];
+        const seen = /* @__PURE__ */ new Set(), parents = /* @__PURE__ */ new Map(), stack = [[start, null]];
         let found = false;
         while (stack.length) {
-          const q = stack.pop();
+          const [q, parent] = stack.pop();
           if (!q || q.dead || seen.has(q)) continue;
           seen.add(q);
+          parents.set(q, parent);
           if (q.box.y0 <= 0.05 || q.supportRoot || q.anchorRevision === revision && q.anchored) {
             found = true;
+            for (let p = q; p; p = parents.get(p)) {
+              p.anchorRevision = revision;
+              p.anchored = true;
+            }
             break;
           }
-          for (const dep of q.supportDeps || []) if (!dep.dead) stack.push(dep);
+          if (q.anchorRevision === revision && !q.anchored) continue;
+          for (const dep of q.supportDeps || []) if (!dep.dead) stack.push([dep, q]);
+        }
+        if (!found) for (const p of seen) {
+          p.anchorRevision = revision;
+          p.anchored = false;
         }
         start.anchorRevision = revision;
         start.anchored = found;
@@ -37128,7 +37470,41 @@ void main() {
         n++;
       }
       for (const q of this.glass) if (q.c && !this.glassHeld(q.c)) q.free = true;
+      const parts = [...all], included = new Set(parts);
+      for (let i = 0; i < parts.length; i++) for (const dep of parts[i].supportDeps || []) if (!included.has(dep)) {
+        included.add(dep);
+        parts.push(dep);
+      }
+      this.supportGraph = new IncrementalSupport(parts.map((p) => ({
+        part: p,
+        root: p.supportRoot || p.box.y0 <= 0.05,
+        below: p.supportBelow || [],
+        lateral: p.supportLateral || [],
+        eligible: all.has(p) && !p.free
+      })));
+      for (const p of parts) {
+        p.supportBelow = void 0;
+        p.supportLateral = void 0;
+      }
       console.log("support prepared", { parts: all.size, free: n });
+    }
+    requestCollapse(wrecked, att) {
+      this.prepare();
+      for (const w of wrecked) {
+        const p = w.c?.part;
+        if (p?.dead) this.supportGraph.invalidate(p, att);
+      }
+    }
+    advanceCollapse(budget = 1) {
+      this.supportGraph?.advance(budget, (p, att) => {
+        if (p.dead) return;
+        this.collapseAtt = att;
+        try {
+          this.startFalls([p], att);
+        } finally {
+          this.collapseAtt = void 0;
+        }
+      });
     }
     collapse(wrecked, att) {
       this.prepare();
@@ -37302,6 +37678,7 @@ void main() {
     }
     // 依目前位移／旋轉／翻倒角度改寫頂點，並更新碰撞體與 box
     applyMotion(p) {
+      this.supportGraph?.invalidate(p);
       const m = p.mv, M = this._m || (this._m = new Matrix4()), T = this._t || (this._t = new Matrix4()), N = this._n || (this._n = new Matrix3()), v = this._v || (this._v = new Vector3());
       const E = m.tipAx === "z" ? [m.tipS * m.hx, 0, 0] : [0, 0, m.tipS * m.hz], ang = m.tipAx === "z" ? -m.tipS * m.tip : m.tipS * m.tip;
       M.makeTranslation(m.px + m.ox, m.py + m.oy, m.pz + m.oz).multiply(T.makeRotationY(m.yaw));
@@ -38392,6 +38769,10 @@ void main() {
       },
       prepare: () => B.prepare(),
       collapse: (w, att) => B.collapse(w, att),
+      requestCollapse: (w, att) => B.requestCollapse(w, att),
+      advanceCollapse: (budget) => B.advanceCollapse(budget),
+      hasPendingCollapse: () => !!B.supportGraph?.pending,
+      cancelCollapse: () => B.supportGraph?.cancel(),
       looseGlass: (w) => B.looseGlass(w),
       push: (p, r, k) => B.push(p, r, k),
       damage: (c, d, dir) => B.damage(c, d, dir),
@@ -38574,6 +38955,18 @@ void main() {
       },
       collapse(w, att) {
         return destruct ? destruct.collapse(w, att) : 0;
+      },
+      requestCollapse(w, att) {
+        return destruct?.requestCollapse(w, att);
+      },
+      advanceCollapse(budget) {
+        destruct?.advanceCollapse(budget);
+      },
+      hasPendingCollapse() {
+        return !!destruct?.hasPendingCollapse();
+      },
+      cancelCollapse() {
+        destruct?.cancelCollapse();
       },
       looseGlass(w) {
         return destruct ? destruct.looseGlass(w) : [];
@@ -39184,6 +39577,10 @@ void main() {
       scene.add(this.mesh);
       this.max = max;
       this.i = 0;
+      this.cells = /* @__PURE__ */ new Map();
+      this.slotCells = new Array(max);
+      this.positions = new Float32Array(max * 3);
+      this.zero = new Matrix4().makeScale(0, 0, 0);
       this._m = new Matrix4();
       this._q = new Quaternion();
       this._spin = new Quaternion();
@@ -39196,9 +39593,25 @@ void main() {
       this._p.copy(p).addScaledVector(n, 3e-3);
       this._m.compose(this._p, q, this._s.set(sx, sy, 1));
       const slot = this.i % this.max;
+      const previous = this.slotCells[slot];
+      if (previous !== void 0) {
+        const set2 = this.cells.get(previous);
+        set2?.delete(slot);
+        if (!set2?.size) this.cells.delete(previous);
+      }
+      this.positions[slot * 3] = this._p.x;
+      this.positions[slot * 3 + 1] = this._p.y;
+      this.positions[slot * 3 + 2] = this._p.z;
+      const key = `${Math.floor(this.positions[slot * 3] / 4)}:${Math.floor(this.positions[slot * 3 + 2] / 4)}`;
+      let set = this.cells.get(key);
+      if (!set) this.cells.set(key, set = /* @__PURE__ */ new Set());
+      set.add(slot);
+      this.slotCells[slot] = key;
       this.mesh.setMatrixAt(slot, this._m);
+      this.mesh.instanceMatrix.addUpdateRange(slot * 16, 16);
       const v = 0.88 + Math.random() * 0.12;
       this.mesh.setColorAt(slot, this._c.setRGB(v, v, v * (0.97 + Math.random() * 0.03)));
+      this.mesh.instanceColor.addUpdateRange(slot * 3, 3);
       this.i++;
       this.mesh.count = Math.min(this.i, this.max);
       this.mesh.instanceMatrix.needsUpdate = true;
@@ -39209,6 +39622,25 @@ void main() {
     }
     addAligned(p, n, sx, sy, angle) {
       this.place(p, n, sx, sy, angle);
+    }
+    clearIn(b) {
+      const ex = b.sx / 2 + 0.15, ey = b.sy / 2 + 0.15, ez = b.sz / 2 + 0.15;
+      let changed = false;
+      for (let x = Math.floor((b.x - ex) / 4); x <= Math.floor((b.x + ex) / 4); x++) for (let z = Math.floor((b.z - ez) / 4); z <= Math.floor((b.z + ez) / 4); z++) {
+        const key = `${x}:${z}`, set = this.cells.get(key);
+        if (!set) continue;
+        for (const slot of set) {
+          const i = slot * 3, p = this.positions;
+          if (Math.abs(p[i] - b.x) >= ex || Math.abs(p[i + 1] - b.y) >= ey || Math.abs(p[i + 2] - b.z) >= ez) continue;
+          this.mesh.setMatrixAt(slot, this.zero);
+          this.mesh.instanceMatrix.addUpdateRange(slot * 16, 16);
+          set.delete(slot);
+          this.slotCells[slot] = void 0;
+          changed = true;
+        }
+        if (!set.size) this.cells.delete(key);
+      }
+      if (changed) this.mesh.instanceMatrix.needsUpdate = true;
     }
   };
   function makeTracerTex() {
@@ -39605,19 +40037,7 @@ void main() {
     }
     // 物件被打爛時，移除貼在它上面的彈孔
     clearDecalsIn(b) {
-      const m = new Matrix4(), zero = new Matrix4().makeScale(0, 0, 0), e = 0.15;
-      for (const d of Object.values(this.decals)) {
-        let hit = false;
-        for (let i = 0; i < d.mesh.count; i++) {
-          d.mesh.getMatrixAt(i, m);
-          const x = m.elements[12], y = m.elements[13], z = m.elements[14];
-          if (Math.abs(x - b.x) < b.sx / 2 + e && Math.abs(y - b.y) < b.sy / 2 + e && Math.abs(z - b.z) < b.sz / 2 + e) {
-            d.mesh.setMatrixAt(i, zero);
-            hit = true;
-          }
-        }
-        if (hit) d.mesh.instanceMatrix.needsUpdate = true;
-      }
+      for (const d of Object.values(this.decals)) d.clearIn(b);
       if (b.c) {
         this.jag.remove((it) => it.owner === b.c);
         this.rebar.remove((it) => it.owner === b.c);
@@ -39763,6 +40183,10 @@ void main() {
       for (const d of Object.values(this.decals)) {
         d.mesh.count = 0;
         d.i = 0;
+        d.cells?.clear();
+        d.slotCells?.fill(void 0);
+        d.mesh.instanceMatrix?.clearUpdateRanges();
+        d.mesh.instanceColor?.clearUpdateRanges();
       }
       this.rubble.clear();
       this.jag.clear();
@@ -44494,30 +44918,60 @@ void main() {
       const M = this.map;
       if (!M.takeWrecked) return;
       const list = M.takeWrecked();
-      if (list.length) (this.wreckQueue ?? (this.wreckQueue = [])).push({ list, index: 0, att });
+      if (list.length) {
+        const groups = /* @__PURE__ */ new Map();
+        for (const w of list) {
+          const cause = w.att !== void 0 ? w.att : att;
+          let a = groups.get(cause);
+          if (!a) groups.set(cause, a = []);
+          a.push(w);
+        }
+        for (const [cause, items] of groups) {
+          (this.wreckQueue ?? (this.wreckQueue = [])).push({ list: items, index: 0, att: cause });
+          M.requestCollapse?.(items, cause);
+        }
+      }
     },
-    processWreckQueue() {
-      const M = this.map, end = performance.now() + 2;
-      while (this.wreckQueue?.length) {
-        const job = this.wreckQueue[0], att = job.att;
+    *wreckWork(job) {
+      const M = this.map, att = job.att;
+      while (job.index < job.list.length) {
         const list = job.list.slice(job.index, job.index + 8);
         job.index += list.length;
-        if (job.index >= job.list.length) this.wreckQueue.shift();
         for (const x of list) {
           this.fx.clearDecalsIn(x);
+          yield;
           this.fx.wakeRubble(x);
+          yield;
+          this.fx.remnants(x);
+          yield;
         }
-        for (const x of list) this.fx.remnants(x);
-        M.collapse?.(list, att);
+        if (!M.requestCollapse) M.collapse?.(list, att);
+        yield;
         for (const c of M.looseGlass?.(list) || []) {
           const q = M.breakGlass(c);
           if (q) {
             this.fx.shatter(q, new Vector3(0, -0.3, 0));
             audio.playGlassBreak(new Vector3(q.x, q.y, q.z), 0.8);
           }
+          yield;
         }
         this.afterWreck(att);
-        if (performance.now() >= end) break;
+        yield;
+      }
+    },
+    processWreckQueue() {
+      const supportPending = this.map.hasPendingCollapse?.();
+      if (!this.wreckQueue?.length && !supportPending) return;
+      const start = performance.now(), end = start + 4;
+      while (this.wreckQueue?.length) {
+        const job = this.wreckQueue[0];
+        job.work ?? (job.work = this.wreckWork(job));
+        if (job.work.next().done) this.wreckQueue.shift();
+        if (performance.now() >= (supportPending ? start + 1 : end)) break;
+      }
+      if (supportPending || this.map.hasPendingCollapse?.()) {
+        this.map.advanceCollapse?.(Math.max(0, Math.min(2, end - performance.now())));
+        this.afterWreck(null);
       }
     },
     // 塌落的牆塊落地、翻倒的桌子撞地：碎屑、聲音、震動，正下方的人受傷
@@ -44849,10 +45303,7 @@ void main() {
       const cam = this.renderer.camera;
       cam.position.set(-20, 12, 30);
       cam.lookAt(0, 2, 0);
-      try {
-        this.renderer.renderer.compile(this.renderer.scene, cam);
-      } catch {
-      }
+      await this.prewarmPrograms();
       await step(1, "\u5B8C\u6210");
       this.hud.show("menu");
       document.addEventListener("pointerlockchange", () => this.onLockChange());
@@ -44864,6 +45315,51 @@ void main() {
       if (this.qs.has("autostart")) setTimeout(() => this.startMatch(), 300);
       window.__game = this;
       window.__audio = audio;
+    }
+    // Move first-use shader work into the loading screen, retaining the existing visual settings.
+    async prewarmPrograms() {
+      const R = this.renderer, r = R.renderer, previousTarget = r.getRenderTarget(), started = performance.now();
+      const warm = this.warmActor = new Soldier(this.opts.team);
+      warm.setWeapon(this.opts.primary);
+      R.scene.add(warm.root);
+      const compile = async (scene, camera) => {
+        if (r.compileAsync) await r.compileAsync(scene, camera);
+        else r.compile(scene, camera);
+      };
+      this.warmupStats = { ready: false };
+      try {
+        r.setRenderTarget(R.target);
+        await compile(R.scene, R.camera);
+        const ids = Object.keys(WEAPONS);
+        for (let i = 0; i < ids.length; i++) {
+          this.hud.loading(0.89 + i / ids.length * 0.07, "\u9810\u71B1\u6B66\u5668\u8207\u89D2\u8272\u8457\u8272\u5668");
+          this.vm.equip(ids[i], 0.6);
+          await compile(R.vmScene, R.vmCamera);
+          await nextFrame();
+        }
+        this.vm.equip(this.opts.primary, 0.6);
+        const replay = new Scene();
+        replay.environment = R.scene.environment;
+        replay.fog = R.scene.fog;
+        replay.add(new HemisphereLight(), new DirectionalLight(), new DirectionalLight());
+        replay.add(warm.root);
+        for (const mesh of this.map.meshes || []) replay.add(mesh.clone());
+        await compile(replay, R.camera);
+        replay.remove(warm.root);
+        R.scene.add(warm.root);
+        this.vm.setVisible(true);
+        R.render();
+        r.setRenderTarget(null);
+        await compile(R.screenScene, R.screenCam);
+        this.warmupStats.ready = true;
+      } catch (e) {
+        this.warmupStats.error = String(e?.message || e);
+      } finally {
+        warm.root.removeFromParent();
+        this.vm.setVisible(false);
+        r.setRenderTarget(previousTarget);
+        this.warmupStats.ms = performance.now() - started;
+      }
     }
     // 武器圖示：用正交相機從側面拍每把槍的剪影，轉成白色 PNG
     renderIcons() {
@@ -44968,6 +45464,8 @@ void main() {
       this.hud.toast(`\u5718\u968A\u7AF6\u6280\u30FB\u7387\u5148\u9054\u5230 <b style="color:#ffe066">${this.goal}</b> \u64CA\u6BBA\u7684\u968A\u4F0D\u7372\u52DD`, 3.5);
     }
     resetMatchState() {
+      this.map?.cancelCollapse?.();
+      this.wreckQueue = [];
       this.resetInput();
       this.timers = [];
       this.endPending = false;

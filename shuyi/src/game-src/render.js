@@ -13,6 +13,7 @@
 //   2. 一個全螢幕 shader 讀那張畫布，套用受傷／震盪／低血量等效果，
 //      再做色調映射與 sRGB 轉換，直接輸出到螢幕
 import * as THREE from 'three';
+import {GpuTimer} from './gpu-timing.js';
 
 const QUALITY = {
   low: { dpr: 1.0, msaa: 0 },
@@ -111,6 +112,10 @@ export class Renderer {
 
     // 多重取樣在離屏畫布上做，螢幕畫布本身不需要反鋸齒
     const r = this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, stencil: false, powerPreference: 'high-performance' });
+    const diagnostic = new URLSearchParams(globalThis.location?.search || '').has('perf');
+    this.gpuTimer = new GpuTimer(r.getContext(), diagnostic);
+    canvas.addEventListener('webglcontextlost', () => this.gpuTimer.dispose());
+    canvas.addEventListener('webglcontextrestored', () => { this.gpuTimer = new GpuTimer(r.getContext(), diagnostic); });
     this.baseDpr = Math.min(window.devicePixelRatio || 1, this.cfg.dpr);
     this.resolutionScale = 1;
     r.setPixelRatio(this.baseDpr);
@@ -192,6 +197,8 @@ export class Renderer {
   render(scene=this.scene,camera=this.camera) {
     const r = this.renderer;
     const autoClear = r.autoClear;
+    this.gpuTimer.begin();
+    try {
     const visibility=scene.userData.spatialVisibility;
     if(visibility){
       // 只找一次投射陰影的平行光，供陰影投射體剔除使用
@@ -216,6 +223,10 @@ export class Renderer {
     r.setRenderTarget(null);
     r.render(this.screenScene, this.screenCam);
 
-    r.autoClear = autoClear;
+    } finally {
+      r.autoClear = autoClear;
+      this.gpuTimer.end();
+    }
+    this.lastWorldStats.gpuMs = this.gpuTimer.lastMs;
   }
 }

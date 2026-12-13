@@ -21,6 +21,7 @@ import { audio } from './audio.js';
 import { WEAPONS, PRIMARIES } from './weapons.js';
 import { buildGunMerged } from './guns.js';
 import { Player } from './player.js';
+import {Soldier} from './character.js';
 import { Bot, TEAM_PREFIX } from './bots.js';
 import { TouchControls } from './touch.js';
 import { combat } from './combat.js';
@@ -94,7 +95,7 @@ export class Game {
     this.hud.setIcons(this.renderIcons());
     const cam = this.renderer.camera;
     cam.position.set(-20, 12, 30); cam.lookAt(0, 2, 0);
-    try { this.renderer.renderer.compile(this.renderer.scene, cam); } catch { /* 部分瀏覽器不支援預編譯，略過 */ }
+    await this.prewarmPrograms();
 
     await step(1, '完成');
     this.hud.show('menu');
@@ -106,6 +107,43 @@ export class Game {
     requestAnimationFrame(this.loop);
     if (this.qs.has('autostart')) setTimeout(() => this.startMatch(), 300);
     window.__game = this; window.__audio = audio;
+  }
+
+  // Move first-use shader work into the loading screen, retaining the existing visual settings.
+  async prewarmPrograms() {
+    const R=this.renderer,r=R.renderer,previousTarget=r.getRenderTarget(),started=performance.now();
+    const warm=this.warmActor=new Soldier(this.opts.team);
+    warm.setWeapon(this.opts.primary);R.scene.add(warm.root);
+    const compile=async(scene,camera)=>{
+      if(r.compileAsync)await r.compileAsync(scene,camera);else r.compile(scene,camera);
+    };
+    this.warmupStats={ready:false};
+    try {
+      r.setRenderTarget(R.target);
+      await compile(R.scene,R.camera);
+      const ids=Object.keys(WEAPONS);
+      for(let i=0;i<ids.length;i++){
+        this.hud.loading(.89+i/ids.length*.07,'預熱武器與角色著色器');
+        this.vm.equip(ids[i],.6);await compile(R.vmScene,R.vmCamera);await nextFrame();
+      }
+      this.vm.equip(this.opts.primary,.6);
+      // Replay lighting uses a different shader variant; share resources without cloning geometry.
+      const replay=new THREE.Scene();replay.environment=R.scene.environment;replay.fog=R.scene.fog;
+      replay.add(new THREE.HemisphereLight(),new THREE.DirectionalLight(),new THREE.DirectionalLight());
+      replay.add(warm.root);for(const mesh of this.map.meshes||[])replay.add(mesh.clone());
+      await compile(replay,R.camera);
+      replay.remove(warm.root);
+      R.scene.add(warm.root);
+      this.vm.setVisible(true);R.render(); // Upload the initial character/hand buffers under the loading screen.
+      r.setRenderTarget(null);await compile(R.screenScene,R.screenCam);
+      this.warmupStats.ready=true;
+    } catch(e) {
+      this.warmupStats.error=String(e?.message||e); // Prewarming is optional; normal rendering remains available.
+    } finally {
+      warm.root.removeFromParent();this.vm.setVisible(false);r.setRenderTarget(previousTarget);
+      this.warmupStats.ms=performance.now()-started;
+    }
+    // Keep one detached material owner so compiled character programs survive between matches.
   }
 
   // 武器圖示：用正交相機從側面拍每把槍的剪影，轉成白色 PNG
@@ -201,6 +239,7 @@ export class Game {
   }
 
   resetMatchState() {
+    this.map?.cancelCollapse?.();this.wreckQueue=[];
     this.resetInput();
     this.timers = []; this.endPending = false;
     this.fixedStep.reset();

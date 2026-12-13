@@ -347,24 +347,44 @@ export const combat = {
     const M = this.map;
     if (!M.takeWrecked) return;
     const list=M.takeWrecked();
-    if(list.length)(this.wreckQueue??=[]).push({list,index:0,att});
+    if(list.length){
+      const groups=new Map();
+      for(const w of list){const cause=w.att!==undefined?w.att:att;let a=groups.get(cause);if(!a)groups.set(cause,a=[]);a.push(w);}
+      for(const [cause,items]of groups){
+        (this.wreckQueue??=[]).push({list:items,index:0,att:cause});
+        M.requestCollapse?.(items,cause);
+      }
+    }
   },
 
-  processWreckQueue() {
-    const M=this.map,end=performance.now()+2;
-    while(this.wreckQueue?.length){
-      const job=this.wreckQueue[0],att=job.att;
+  *wreckWork(job) {
+    const M=this.map,att=job.att;
+    while(job.index<job.list.length){
       const list=job.list.slice(job.index,job.index+8);job.index+=list.length;
-      if(job.index>=job.list.length)this.wreckQueue.shift();
-      for (const x of list) { this.fx.clearDecalsIn(x); this.fx.wakeRubble(x); }
-      for (const x of list) this.fx.remnants(x);
-      M.collapse?.(list, att);
+      for(const x of list){this.fx.clearDecalsIn(x);yield;this.fx.wakeRubble(x);yield;this.fx.remnants(x);yield;}
+      if(!M.requestCollapse)M.collapse?.(list,att);
+      yield;
       for (const c of M.looseGlass?.(list) || []) {
         const q = M.breakGlass(c);
         if (q) { this.fx.shatter(q, new THREE.Vector3(0, -0.3, 0)); audio.playGlassBreak(new THREE.Vector3(q.x, q.y, q.z), 0.8); }
+        yield;
       }
-      this.afterWreck(att);
-      if(performance.now()>=end)break;
+      this.afterWreck(att);yield;
+    }
+  },
+
+  processWreckQueue() {
+    const supportPending=this.map.hasPendingCollapse?.();
+    if(!this.wreckQueue?.length&&!supportPending)return;
+    const start=performance.now(),end=start+4;
+    while(this.wreckQueue?.length){
+      const job=this.wreckQueue[0];job.work??=this.wreckWork(job);
+      if(job.work.next().done)this.wreckQueue.shift();
+      if(performance.now()>=(supportPending?start+1:end))break;
+    }
+    if(supportPending||this.map.hasPendingCollapse?.()){
+      this.map.advanceCollapse?.(Math.max(0,Math.min(2,end-performance.now())));
+      this.afterWreck(null);
     }
   },
 

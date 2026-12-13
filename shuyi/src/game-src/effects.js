@@ -132,7 +132,7 @@ class ParticlePool {
 
 const _Z = new THREE.Vector3(0, 0, 1);
 
-class DecalLayer {
+export class DecalLayer {
   constructor(scene, tex, max, opts = {}) {
     const mat = new THREE.MeshStandardMaterial({
       map: tex, transparent: true, depthWrite: false,
@@ -148,6 +148,8 @@ class DecalLayer {
     scene.add(this.mesh);
     this.max = max;
     this.i = 0;   // 已放過的總數（clearDecals 會歸零）
+    this.cells = new Map(); this.slotCells = new Array(max); this.positions = new Float32Array(max * 3);
+    this.zero = new THREE.Matrix4().makeScale(0,0,0);
     this._m = new THREE.Matrix4(); this._q = new THREE.Quaternion(); this._spin = new THREE.Quaternion();
     this._p = new THREE.Vector3(); this._s = new THREE.Vector3(); this._c = new THREE.Color();
   }
@@ -157,9 +159,16 @@ class DecalLayer {
     this._p.copy(p).addScaledVector(n, 0.003);
     this._m.compose(this._p, q, this._s.set(sx, sy, 1));
     const slot = this.i % this.max;
+    const previous = this.slotCells[slot];
+    if (previous !== undefined) { const set=this.cells.get(previous);set?.delete(slot);if(!set?.size)this.cells.delete(previous); }
+    this.positions[slot*3]=this._p.x;this.positions[slot*3+1]=this._p.y;this.positions[slot*3+2]=this._p.z;
+    const key=`${Math.floor(this.positions[slot*3]/4)}:${Math.floor(this.positions[slot*3+2]/4)}`;
+    let set=this.cells.get(key);if(!set)this.cells.set(key,set=new Set());set.add(slot);this.slotCells[slot]=key;
     this.mesh.setMatrixAt(slot, this._m);
+    this.mesh.instanceMatrix.addUpdateRange(slot*16,16);
     const v = 0.88 + Math.random() * 0.12;
     this.mesh.setColorAt(slot, this._c.setRGB(v, v, v * (0.97 + Math.random() * 0.03)));
+    this.mesh.instanceColor.addUpdateRange(slot*3,3);
     this.i++;
     this.mesh.count = Math.min(this.i, this.max);
     this.mesh.instanceMatrix.needsUpdate = true;
@@ -169,6 +178,20 @@ class DecalLayer {
   add(p, n, size) { this.place(p, n, size, size, Math.random() * Math.PI * 2); }
 
   addAligned(p, n, sx, sy, angle) { this.place(p, n, sx, sy, angle); }
+  clearIn(b) {
+    const ex=b.sx/2+.15,ey=b.sy/2+.15,ez=b.sz/2+.15;
+    let changed=false;
+    for(let x=Math.floor((b.x-ex)/4);x<=Math.floor((b.x+ex)/4);x++)for(let z=Math.floor((b.z-ez)/4);z<=Math.floor((b.z+ez)/4);z++){
+      const key=`${x}:${z}`,set=this.cells.get(key);if(!set)continue;
+      for(const slot of set){const i=slot*3,p=this.positions;
+        if(Math.abs(p[i]-b.x)>=ex||Math.abs(p[i+1]-b.y)>=ey||Math.abs(p[i+2]-b.z)>=ez)continue;
+        this.mesh.setMatrixAt(slot,this.zero);this.mesh.instanceMatrix.addUpdateRange(slot*16,16);
+        set.delete(slot);this.slotCells[slot]=undefined;changed=true;
+      }
+      if(!set.size)this.cells.delete(key);
+    }
+    if(changed)this.mesh.instanceMatrix.needsUpdate=true;
+  }
 }
 
 // 曳光貼圖：橫向是彈頭（右）→ 尾巴（左）的亮度漸層，縱向是細細的光芯
@@ -466,15 +489,7 @@ export class Effects {
   }
   // 物件被打爛時，移除貼在它上面的彈孔
   clearDecalsIn(b) {
-    const m = new THREE.Matrix4(), zero = new THREE.Matrix4().makeScale(0, 0, 0), e = 0.15;
-    for (const d of Object.values(this.decals)) {
-      let hit = false;
-      for (let i = 0; i < d.mesh.count; i++) {
-        d.mesh.getMatrixAt(i, m); const x = m.elements[12], y = m.elements[13], z = m.elements[14];
-        if (Math.abs(x - b.x) < b.sx / 2 + e && Math.abs(y - b.y) < b.sy / 2 + e && Math.abs(z - b.z) < b.sz / 2 + e) { d.mesh.setMatrixAt(i, zero); hit = true; }
-      }
-      if (hit) d.mesh.instanceMatrix.needsUpdate = true;
-    }
+    for (const d of Object.values(this.decals)) d.clearIn(b);
     if (b.c) { this.jag.remove((it) => it.owner === b.c); this.rebar.remove((it) => it.owner === b.c); }
   }
   // 物件被打爛：原本堆在它上面的殘骸、彈殼重新掉落
@@ -572,7 +587,10 @@ export class Effects {
     for (const light of this.lights) { light.t = 0; light.l.intensity = 0; }
     this.chunkMesh.count = this.shardMesh.count = this.caseMesh.count = 0;
     this.add.geo.setDrawRange(0, 0); this.smoke.geo.setDrawRange(0, 0);
-    for (const d of Object.values(this.decals)) { d.mesh.count = 0; d.i = 0; }
+    for (const d of Object.values(this.decals)) {
+      d.mesh.count = 0; d.i = 0; d.cells?.clear(); d.slotCells?.fill(undefined);
+      d.mesh.instanceMatrix?.clearUpdateRanges();d.mesh.instanceColor?.clearUpdateRanges();
+    }
     this.rubble.clear(); this.jag.clear(); this.rebar.clear(); this.chunks = []; this.shards = []; this.cases = [];
   }
   bloodSplat(p) {
